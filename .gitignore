@@ -1,0 +1,15 @@
+.venv/
+.sitl_pids
+sitl/logs/
+logs/
+.orch.pid
+.dev_revision
+.fleet.runtime.json
+__pycache__/
+*.pyc
+.DS_Store
+dump*.out
+eeprom.bin
+Untitled
+terrain/
+sitl/terrain/
