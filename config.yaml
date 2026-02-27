@@ -1,0 +1,79 @@
+# Effectifs. 10 quads essaim + 2 cibles avion (hors mesh).
+copters: 10
+planes: 0
+targets: 2
+target_sysid: 100
+# Cibles ★ : copter | plane
+target_vehicle: plane
+
+fleet:
+  max_vehicles: 100
+  # Au-delà ~25–40, la machine ne tient souvent pas 100 SITL temps réel
+  max_sitl_recommended: 35
+  # Pads sol: lignes de 10, 1 m entre voisins (SITL --home + décollage)
+  pad_cols: 10
+  pad_spacing_m: 1.0
+
+home:
+  # Mairie de Fresnoy-le-Luat (Place Daniel-Bourgois, 60800)
+  lat: 49.21390
+  lon: 2.78510
+  alt_m: 97.0
+
+sitl:
+  # Binaires avec AP_SwarmMesh (PR #33881) — build: ~/ardupilot-swarmmesh
+  ardupilot_dir: ~/ardupilot-swarmmesh
+  # MAVLink : TCP SERIAL0 SITL (5760 + 10×instance) — ne pas utiliser udpclient
+  serial0_tcp_base: 5760
+  serial0_tcp_step: 10
+  base_port: 5760
+  port_step: 10
+  spawn_delay_s: 0.2
+  speedup: 1
+
+# AP_SwarmMesh (PR ArduPilot #33881) — bus UDP multicast SITL
+mesh:
+  enabled: true
+  mcast_addr: 239.65.83.0
+  mcast_port: 57733
+  link_ttl_s: 3.0
+  # portée radio simulée (multicast SITL n'a pas de limite)
+  range_m: 200
+  separation_m: 15
+  gateway_sysid: 1
+  # P2P_TYPE=10 (SITL) injecté via sitl/copter.parm
+
+# Vitesses : quads = ratio × croisière avion (cible)
+speeds:
+  plane_m_s: 20.0
+  copter_plane_ratio: 3.0
+
+orbit:
+  default_radius_m: 200.0
+  copter_alt_base_m: 50.0
+  plane_alt_base_m: 120.0
+  alt_step_m: 3.0
+
+formation:
+  default: circle
+  spacing_m: 35
+
+converge:
+  copter_ring_m: 15.0
+  plane_loiter_m: 150.0
+  arrive_m: 25.0
+
+target_patrol:
+  # offsets en m (est, nord) depuis la mairie
+  points:
+    - [250, 0]
+    - [250, 200]
+    - [80, 200]
+    - [80, 0]
+
+server:
+  host: 127.0.0.1
+  port: 18888
+
+openrouter:
+  model: meta-llama/llama-3.2-3b-instruct
