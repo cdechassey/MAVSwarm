@@ -1,0 +1,156 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>GCS Essaim — SITL</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Rajdhani:wght@500;600;700&family=Share+Tech+Mono&display=swap" rel="stylesheet" />
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="/viewer/app.css" />
+</head>
+<body data-role="ops">
+  <div class="classif">Exercice SITL — non opérationnel</div>
+  <header class="mast">
+    <div class="unit">
+      <span class="unit-k">GCS-01</span>
+      <span class="unit-v">ESSAIM</span>
+    </div>
+    <nav id="role-nav" class="roles" aria-label="Poste opérateur">
+      <button type="button" data-role="sit" aria-pressed="false"><kbd>1</kbd>SIT</button>
+      <button type="button" data-role="cmd" aria-pressed="false"><kbd>2</kbd>CMD</button>
+      <button type="button" data-role="ops" aria-pressed="true"><kbd>3</kbd>OPS</button>
+      <button type="button" data-role="tgt" aria-pressed="false"><kbd>4</kbd>TGT</button>
+      <button type="button" data-role="sys" aria-pressed="false"><kbd>5</kbd>SYS</button>
+    </nav>
+    <div class="hud">
+      <div class="chip"><span class="k">LNK</span><span id="stat-links" class="v">—</span></div>
+      <div class="chip"><span class="k">SITL</span><span id="stat-sitl" class="v">—</span></div>
+      <div class="chip"><span class="k">MESH</span><span id="stat-mesh" class="v">—</span></div>
+      <div class="chip chip-tgt"><span class="k">CIBLE</span><span id="stat-target" class="v">—</span></div>
+      <div class="chip"><span class="k">SIM</span><span id="stat-ratio" class="v">1.0×</span></div>
+      <div class="chip chip-sel"><span class="k">SEL</span><span id="stat-selection" class="v">—</span></div>
+      <div class="chip"><span class="k">ZULU</span><span id="hud-clock" class="v">--:--:--Z</span></div>
+      <span id="stat-cue" class="cue"></span>
+    </div>
+  </header>
+  <p id="ai-error" class="alert-bar" role="alert"></p>
+  <div class="layout">
+    <div id="map-wrap">
+      <div id="map"></div>
+      <p id="map-cue" class="map-cue">CLIC CARTE = centre d’orbite ou de tenue</p>
+      <aside class="view3d-wrap bracket">
+        <h2>Profil alt</h2>
+        <canvas id="view3d"></canvas>
+        <p class="hint view3d-hint">Altitude relative (m)</p>
+      </aside>
+    </div>
+    <aside class="dock bracket">
+      <header class="dock-head">
+        <h1 id="dock-title">OPS — ESSAIM</h1>
+        <p id="dock-duty" class="duty">Quads et avions amis. La cible ★ n’est pas commandée ici.</p>
+        <p id="fleet-summary" class="fleet-line">—</p>
+      </header>
+
+      <section id="sec-cmd" class="station" data-stations="cmd" hidden>
+        <h2>Exercice</h2>
+        <button type="button" id="btn-start-demo" class="primary">Lancer — décollage essaim + orbite</button>
+        <p class="hint">Relance la liaison, fait décoller l’essaim, pose une orbite. La cible ★ reste au sol.</p>
+        <h2>Ordre vocal</h2>
+        <div class="ai">
+          <input id="phrase" type="text" placeholder="Ordre en langage clair…" autocomplete="off" />
+          <button type="button" id="btn-phrase">Envoyer</button>
+          <button type="button" id="btn-mic" title="Dicter">Voix</button>
+        </div>
+      </section>
+
+      <section id="sec-tgt" class="station target-box" data-stations="tgt" hidden>
+        <h2>Piste ★</h2>
+        <p id="target-status" class="target-status">—</p>
+        <button type="button" id="btn-target-takeoff" class="primary-target">Décollage cible</button>
+        <div class="btn-row">
+          <button type="button" id="btn-target-land">Atterrissage</button>
+          <button type="button" id="btn-sel-target-panel" title="Sélectionner ★ sur la carte">Piste ★</button>
+        </div>
+        <h2>Guidage</h2>
+        <div class="btn-row">
+          <button type="button" data-target="patrol">Patrouille</button>
+          <button type="button" data-target="loiter">Loiter</button>
+          <button type="button" data-target="goto" class="active">Aller à</button>
+        </div>
+        <button type="button" id="btn-target-apply" class="primary-target">Engager guidage</button>
+        <p class="hint">1. Décollage · 2. clic carte · 3. mode · 4. Engager. L’essaim ne bouge pas.</p>
+      </section>
+
+      <section id="sec-ops" class="station" data-stations="ops">
+        <h2>Vol essaim</h2>
+        <div class="btn-row">
+          <button type="button" id="btn-takeoff" class="go">Décollage</button>
+          <button type="button" id="btn-land" class="stop">Atterrissage</button>
+        </div>
+        <h2>Mission</h2>
+        <div class="btn-row">
+          <button type="button" data-mission="orbit">Orbite</button>
+          <button type="button" data-mission="converge">Converger ★</button>
+          <button type="button" data-mission="hold">Tenir</button>
+        </div>
+        <h2>Formation</h2>
+        <div class="btn-row">
+          <button type="button" data-formation="square" class="active">Carré</button>
+          <button type="button" data-formation="circle">Rond</button>
+          <button type="button" data-formation="spiral">Spirale</button>
+          <button type="button" data-formation="star">Étoile</button>
+        </div>
+        <button type="button" id="btn-apply" class="primary">Renvoyer l’ordre</button>
+        <p class="hint">Mission et formation partent tout de suite vers la sélection, ou tout l’essaim si rien n’est coché. Jamais vers ★.</p>
+      </section>
+
+      <section id="sec-sys" class="station" data-stations="sys" hidden>
+        <h2>Effectif</h2>
+        <div class="btn-row fleet-add">
+          <input id="fleet-add-count" type="number" min="1" max="50" value="1" title="Nombre à ajouter" />
+          <button type="button" id="btn-add-copter">+ Quad</button>
+          <button type="button" id="btn-add-plane">+ Avion</button>
+        </div>
+        <h2>Liaison</h2>
+        <div class="btn-row stack">
+          <button type="button" id="btn-spawn-sitl">Relever SITL manquants</button>
+          <button type="button" id="btn-reconnect">Reprendre MAVLink</button>
+        </div>
+        <h2>SwarmMesh</h2>
+        <div class="btn-row">
+          <button type="button" id="btn-mesh-toggle" class="active">Mesh ON</button>
+        </div>
+        <p id="mesh-summary" class="hint">Tirets bleus = bus multicast. Cible exclue.</p>
+      </section>
+
+      <section id="sec-obj" class="station grow-list" data-stations="sit cmd ops">
+        <h2>Objectifs</h2>
+        <div id="objectives-list" class="scroll"></div>
+      </section>
+
+      <section id="sec-forces" class="station forces" data-stations="sit cmd ops tgt sys">
+        <h2 class="row-title">
+          <span id="tracks-label">Pistes</span>
+          <select id="drone-filter" aria-label="Filtrer par objectif"><option value="">Tous</option></select>
+        </h2>
+        <div class="btn-row sel-toolbar" data-stations="ops tgt">
+          <button type="button" id="btn-sel-all" title="Tout l’essaim visible">Tout</button>
+          <button type="button" id="btn-sel-quads">Quads</button>
+          <button type="button" id="btn-sel-planes">Avions</button>
+          <button type="button" id="btn-sel-target" title="Drone cible ★">Cible ★</button>
+          <button type="button" id="btn-sel-none">Aucun</button>
+        </div>
+        <div id="drones-list" class="scroll drones"></div>
+      </section>
+    </aside>
+  </div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="/viewer/dev_reload.js"></script>
+  <script src="/viewer/status.js"></script>
+  <script src="/viewer/view3d.js"></script>
+  <script src="/viewer/stations.js"></script>
+  <script src="/viewer/map.js"></script>
+</body>
+</html>
