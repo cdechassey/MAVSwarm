@@ -1,0 +1,12 @@
+---
+description: Dev dronesimu — dev_watch supervise l'orchestrateur
+alwaysApply: true
+---
+
+# dronesimu — dev / HMR
+
+1. Garder **`./scripts/dev.sh`** en cours. Relance auto si process mort ou `/api/health` down 3 s.
+2. Restart orch seulement si `fleet/`, `main.py`, `config.yaml`, `sitl/launch.py`, `sitl/vehicle.py` changent.
+3. Modif `viewer/` : bump `.dev_revision` + reload navigateur, **sans** tuer `:18888`.
+4. Ne pas demander de relancer `main.py` ni refresh — le watcher s'en charge.
+5. SITL : `python sitl/launch.py start` seulement si `--home` / effectif / params SITL changent. Ne pas relancer SITL pour un restart orch.
