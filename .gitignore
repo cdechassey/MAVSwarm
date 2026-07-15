@@ -1,5 +1,7 @@
+.env
 .venv/
 .sitl_pids
+.sitl.lock
 sitl/logs/
 logs/
 .orch.pid
