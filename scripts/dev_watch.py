@@ -79,8 +79,19 @@ def listen_pids(p: int) -> list[int]:
 
 def kill_port_listeners(p: int) -> None:
     for pid in listen_pids(p):
-        subprocess.run(["kill", str(pid)], check=False)
         subprocess.run(["kill", "-9", str(pid)], check=False)
+
+
+def wait_port_free(p: int, timeout_s: float = 8.0) -> bool:
+    """Ne pas relancer tant que l'ancien LISTEN tient le port (process stuck in exit)."""
+    kill_port_listeners(p)
+    t0 = time.time()
+    while time.time() - t0 < timeout_s:
+        if not listen_pids(p):
+            return True
+        kill_port_listeners(p)
+        time.sleep(0.25)
+    return not listen_pids(p)
 
 
 class _PidProc:
@@ -173,6 +184,9 @@ class Supervisor:
             if not force and self._adopt_running():
                 return
             self.stop()
+            if not wait_port_free(port()):
+                print(f"[dev_watch] port {port()} encore pris, retry", flush=True)
+                return
             write_revision()
             LOG.parent.mkdir(parents=True, exist_ok=True)
             self._log_fh = open(LOG, "a")

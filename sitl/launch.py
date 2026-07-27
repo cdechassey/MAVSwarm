@@ -1,11 +1,9 @@
 #!/usr/bin/env python3
-"""Lance / arrête les instances SITL headless."""
+"""Lance / arrête les instances SITL headless. start tue tout SITL machine puis spawn."""
 from __future__ import annotations
 
 import argparse
 import os
-import signal
-import subprocess
 import sys
 import time
 import urllib.error
@@ -25,9 +23,7 @@ import yaml
 
 from fleet.fleet_spec import load_members
 from fleet.sitl_layout import members_sorted
-from sitl.vehicle import PID_FILE, spawn_vehicle
-
-LOG_DIR = ROOT / "sitl" / "logs"
+from sitl.vehicle import kill_all_sitl, spawn_vehicle, write_pid_file
 
 
 def load_config() -> dict:
@@ -37,39 +33,34 @@ def load_config() -> dict:
     return cfg
 
 
-def launch_all(cfg: dict) -> list[int]:
+def launch_all(cfg: dict, reset: bool = False) -> list[int]:
     members = load_members(cfg)
-    PID_FILE.unlink(missing_ok=True)
+    killed = kill_all_sitl()
     pids: list[int] = []
     for m in members_sorted(members):
-        pids.append(
-            spawn_vehicle(cfg, m.vehicle, m.instance, m.sysid, record_pid=False, role=m.role)
+        pid = spawn_vehicle(
+            cfg,
+            m.vehicle,
+            m.instance,
+            m.sysid,
+            record_pid=False,
+            role=m.role,
+            restart=True,
         )
-    PID_FILE.write_text("\n".join(str(x) for x in pids))
-    from fleet.sitl_layout import mavlink_tcp_port
-
-    ports = [mavlink_tcp_port(m.instance, cfg) for m in members]
-    print(f"SITL lancé: {len(pids)} processus, MAVLink TCP {ports}")
-    time.sleep(1.0)
+        pids.append(pid)
+    write_pid_file(pids)
+    print(f"SITL wipe {killed} process, {len(pids)} lancés, MAVLink TCP")
     _notify_orchestrator_reconnect(cfg)
     return pids
 
 
 def stop_all() -> None:
-    if PID_FILE.exists():
-        for line in PID_FILE.read_text().splitlines():
-            try:
-                os.kill(int(line.strip()), signal.SIGTERM)
-            except ProcessLookupError:
-                pass
-        PID_FILE.unlink(missing_ok=True)
-    for name in ("arducopter", "arduplane"):
-        subprocess.run(["pkill", "-9", "-f", f"build/sitl/bin/{name}"], check=False)
-    time.sleep(1.0)
-    print("SITL arrêté")
+    n = kill_all_sitl()
+    time.sleep(0.3)
+    print(f"SITL arrêté ({n} process)")
 
 
-def wait_orchestrator(cfg: dict, timeout_s: float = 30.0) -> bool:
+def wait_orchestrator(cfg: dict, timeout_s: float = 8.0) -> bool:
     port = int(cfg["server"]["port"])
     url = f"http://127.0.0.1:{port}/api/state"
     t0 = time.time()
@@ -85,6 +76,9 @@ def wait_orchestrator(cfg: dict, timeout_s: float = 30.0) -> bool:
 
 
 def _notify_orchestrator_reconnect(cfg: dict) -> None:
+    if not wait_orchestrator(cfg):
+        print("Orchestrateur absent — SITL ok, reconnect plus tard")
+        return
     url = f"http://127.0.0.1:{int(cfg['server']['port'])}/api/mavlink/reconnect"
     try:
         req = urllib.request.Request(url, data=b"{}", method="POST")
@@ -97,19 +91,16 @@ def _notify_orchestrator_reconnect(cfg: dict) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("action", choices=["start", "stop"])
+    parser.add_argument(
+        "--reset",
+        action="store_true",
+        help="No-op : start tue déjà tout SITL/ArduPilot machine.",
+    )
     args = parser.parse_args()
     if args.action == "stop":
         stop_all()
         return
-    cfg = load_config()
-    stop_all()
-    if not wait_orchestrator(cfg):
-        print(
-            "Orchestrateur injoignable. Lancer d'abord: ./scripts/dev.sh (ou python main.py)",
-            file=sys.stderr,
-        )
-        sys.exit(1)
-    launch_all(cfg)
+    launch_all(load_config(), reset=args.reset)
 
 
 if __name__ == "__main__":

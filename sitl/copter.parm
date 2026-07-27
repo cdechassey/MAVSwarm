@@ -38,4 +38,16 @@ P2P_TTL 8
 P2P_SR_POSITION 4
 P2P_SR_EXT_STAT 1
 P2P_SR_EXTRA1 1
+P2P_SR_COORD 4
 P2P_PRUNE_SECS 15
+# FOLLOW intercept : la position cible arrive en GLOBAL_POSITION_INT.
+# FOLL_ENABLE est un flag de boot — doit être à 1 avant le démarrage.
+FOLL_ENABLE 1
+FOLL_OPTIONS 2
+FOLL_DIST_MAX 0
+FOLL_OFS_X 0
+FOLL_OFS_Y 0
+FOLL_OFS_Z 0
+FOLL_ALT_TYPE 1
+# 255 : le filtre FOLLOW ignore les GPI. L'election lit la table etrangere.
+FOLL_SYSID 255
