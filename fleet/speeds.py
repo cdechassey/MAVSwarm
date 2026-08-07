@@ -16,6 +16,18 @@ def copter_speed_m_s(cfg: dict) -> float:
     return plane_cruise_m_s(cfg) * ratio
 
 
+def converge_speed(link, vehicle: str, cfg: dict) -> None:
+    """Dash traitement autonome : quad = ratio × croisière avion."""
+    if vehicle == "copter":
+        m_s = copter_speed_m_s(cfg)
+        link.set_param("WP_SPD", m_s)
+        link.set_param("LOIT_SPEED_MS", m_s)
+        link._cmd(178, 1, m_s, -1, 0, 0, 0, 0)
+        return
+    cruise = plane_cruise_m_s(cfg)
+    link._cmd(178, 0, cruise, -1, 0, 0, 0, 0)
+
+
 def apply_vehicle_speeds(link, vehicle: str, cfg: dict) -> None:
     """Push params MAVLink + DO_CHANGE_SPEED (m/s)."""
     if vehicle == "plane":

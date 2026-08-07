@@ -24,6 +24,13 @@ def offset_m(home: LatLon, east_m: float, north_m: float, alt_m: float | None = 
     return LatLon(lat, lon, alt_m if alt_m is not None else home.alt_m)
 
 
+def en_m(home: LatLon, p: LatLon) -> tuple[float, float]:
+    """Est / nord (m) de home → p."""
+    de = (p.lon - home.lon) * m_per_deg_lon(home.lat)
+    dn = (p.lat - home.lat) * M_PER_DEG_LAT
+    return de, dn
+
+
 def distance_m(a: LatLon, b: LatLon) -> float:
     de = (b.lon - a.lon) * m_per_deg_lon(a.lat)
     dn = (b.lat - a.lat) * M_PER_DEG_LAT

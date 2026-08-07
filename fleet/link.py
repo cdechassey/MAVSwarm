@@ -1,14 +1,16 @@
 """MAVLink — seul module qui émet vers SITL.
 
-Robustesse TCP SERIAL0 (1 client) :
-- garder le socket tant qu'il est vivant (ne jamais close sur HB tardif)
-- pymavlink autoreconnect si le peer coupe
-- reconnect orch seulement si socket mort, avec backoff
+TCP SERIAL0 = 1 client. Un socket half-open (SITL encore ESTABLISHED,
+plus aucun heartbeat) fige l'essaim : le tick ne doit jamais bloquer
+dedans. Connect court, pas d'autoreconnect pymavlink, RST au close.
+L'orch décide reset puis respawn du SITL muet.
 """
 from __future__ import annotations
 
 import logging
+import math
 import socket
+import struct
 import sys
 import threading
 import time
@@ -34,6 +36,20 @@ _MSG_HEARTBEAT = 0
 HB_OK_S = 6.0
 # silence long sans pour autant tuer le TCP
 HB_WARN_S = 12.0
+# heal orch : reset socket, puis respawn SITL si toujours muet
+HB_RESET_S = 8.0
+HB_RESPAWN_S = 25.0
+CONNECT_TIMEOUT_S = 0.4
+_CONNECT_GATE = threading.Lock()
+
+
+def link_heal_action(dead_for: float, socket_up: bool) -> str:
+    """wait | reset | respawn. Le tick n'ouvre qu'un TCP à la fois."""
+    if dead_for < HB_RESET_S and socket_up:
+        return "wait"
+    if dead_for >= HB_RESPAWN_S:
+        return "respawn"
+    return "reset"
 
 
 class MavlinkLink:
@@ -49,9 +65,15 @@ class MavlinkLink:
         self.alt_m = 0.0
         self.relative_alt_m = 0.0
         self.armed = False
+        self._disarm_since = 0.0
+        self.arm_result: int | None = None
+        self.takeoff_result: int | None = None
         self.mode = ""
         self.hdg = 0.0
         self.groundspeed_m_s = 0.0
+        self.vn_m_s = 0.0
+        self.ve_m_s = 0.0
+        self.vd_m_s = 0.0
         self.ekf_pos_ok = False
         self.gps_fix = 0
         self._gcs_hb_at = 0.0
@@ -79,12 +101,7 @@ class MavlinkLink:
         return port if isinstance(port, socket.socket) else None
 
     def socket_alive(self) -> bool:
-        """True si le TCP est encore établi (même sans HB récent)."""
-        if self.conn is None:
-            return False
-        # HB récent = lien vivant : ne jamais couper (évite faux négatifs getpeername)
-        if self.last_heartbeat and (time.time() - self.last_heartbeat) < 30.0:
-            return True
+        """TCP établi. Un HB récent ne masque pas un socket déjà mort."""
         sock = self._sock()
         if sock is None:
             return False
@@ -102,16 +119,17 @@ class MavlinkLink:
         if sock is None:
             return
         try:
+            # Bloquant = le tick tient orch._lock dans send() et la simu gèle.
+            sock.setblocking(False)
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
             if sys.platform == "darwin":
-                # idle avant keepalive (secondes)
-                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 20)
+                sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPALIVE, 5)
             else:
                 if hasattr(socket, "TCP_KEEPIDLE"):
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 20)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPIDLE, 5)
                 if hasattr(socket, "TCP_KEEPINTVL"):
-                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 5)
+                    sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPINTVL, 1)
                 if hasattr(socket, "TCP_KEEPCNT"):
                     sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_KEEPCNT, 3)
         except OSError:
@@ -128,35 +146,49 @@ class MavlinkLink:
             if self.conn is not None:
                 self._silent_close()
             url = self._url()
-            try:
-                self.conn = mavutil.mavlink_connection(
-                    url,
-                    source_system=self._src_system,
-                    source_component=190,
-                    dialect="ardupilotmega",
-                    autoreconnect=True,
-                    retries=4,
-                    reconnect_delay=0.25,
-                )
-                self.conn.target_system = self.sysid
-                self.conn.target_component = 1
-                self._tune_socket()
-                self._connects += 1
-                self._connected_at = time.time()
-                # jamais wait_heartbeat ici : race avec poll() sur le même conn
-                self.last_heartbeat = 0.0
-                self._request_streams(force=True)
-                self._fail_streak = 0
-                self._reconnect_after = 0.0
-                log.info("sysid %s TCP %s connecté (#%s)", self.sysid, self.port, self._connects)
-                return True
-            except Exception as e:
-                self._fail_streak += 1
-                delay = min(30.0, 0.5 * (1.7 ** min(self._fail_streak, 10)))
-                self._reconnect_after = time.time() + delay
-                log.warning("sysid %s connect %s échoué (retry %.1fs): %s", self.sysid, url, delay, e)
-                self._silent_close()
-                return False
+            with _CONNECT_GATE:
+                return self._connect_bounded(url)
+
+    def _connect_bounded(self, url: str) -> bool:
+        """Appelé sous self._lock et _CONNECT_GATE."""
+        prev_timeout = socket.getdefaulttimeout()
+        try:
+            # pymavlink connect() est bloquant : plafond court, 1 essai
+            socket.setdefaulttimeout(CONNECT_TIMEOUT_S)
+            self.conn = mavutil.mavlink_connection(
+                url,
+                source_system=self._src_system,
+                source_component=190,
+                dialect="ardupilotmega",
+                autoreconnect=False,
+                retries=1,
+                reconnect_delay=0,
+            )
+            self.conn.target_system = self.sysid
+            self.conn.target_component = 1
+            # EOF/reset ne doit pas rappeler do_connect() dans recv()
+            self.conn.autoreconnect = False
+            self.conn.handle_eof = lambda: None
+            self.conn.handle_disconnect = lambda: None
+            self._tune_socket()
+            self._connects += 1
+            self._connected_at = time.time()
+            # jamais wait_heartbeat ici : race avec poll() sur le même conn
+            self.last_heartbeat = 0.0
+            self._request_streams(force=True)
+            self._fail_streak = 0
+            self._reconnect_after = 0.0
+            log.info("sysid %s TCP %s connecté (#%s)", self.sysid, self.port, self._connects)
+            return True
+        except Exception as e:
+            self._fail_streak += 1
+            delay = min(30.0, 0.5 * (1.7 ** min(self._fail_streak, 10)))
+            self._reconnect_after = time.time() + delay
+            log.warning("sysid %s connect %s échoué (retry %.1fs): %s", self.sysid, url, delay, e)
+            self._silent_close()
+            return False
+        finally:
+            socket.setdefaulttimeout(prev_timeout)
 
     def bind(self) -> None:
         if self.conn:
@@ -176,14 +208,16 @@ class MavlinkLink:
         return self.connect(timeout=0)
 
     def maintain(self) -> bool:
-        """À chaque tick : garder / rétablir sans thrash (non-bloquant)."""
-        if self.socket_alive():
-            return True
-        return self.connect(timeout=0)
+        """Socket établi seulement. Reconnect = heal orch, jamais dans poll."""
+        return self.socket_alive()
 
     def reset_for_sitl_restart(self) -> None:
         """SITL relancé : anciennes sockets mortes — close propre + reconnect immédiat autorisé."""
         self.last_heartbeat = 0.0
+        self.armed = False
+        self._disarm_since = 0.0
+        self.takeoff_result = None
+        self.arm_result = None
         self._connected_at = 0.0
         self._reconnect_after = 0.0
         self._fail_streak = 0
@@ -191,6 +225,13 @@ class MavlinkLink:
         self._silent_close()
 
     def _silent_close(self) -> None:
+        sock = self._sock()
+        if sock is not None:
+            try:
+                # RST : SITL lâche le slot SERIAL0 tout de suite
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_LINGER, struct.pack("ii", 1, 0))
+            except OSError:
+                pass
         if self.conn:
             try:
                 self.conn.close()
@@ -200,20 +241,16 @@ class MavlinkLink:
         self.conn = None
 
     def _recover_socket(self) -> None:
-        """Peer reset : laisser pymavlink reconnecter, sinon reopen."""
-        if self.conn is not None and getattr(self.conn, "autoreconnect", False):
-            try:
-                self.conn.reconnect()
-                self._tune_socket()
-                self._request_streams(force=True)
-                return
-            except Exception:
-                pass
+        """Peer mort. Pas de reconnect pymavlink (bloquant, sous le lock du tick)."""
         self._silent_close()
 
-    def _recv_batch(self, limit: int = 256) -> list[Any]:
+    def _recv_batch(self, limit: int = 2000) -> list[Any]:
+        self._tune_socket()
         out: list[Any] = []
+        deadline = time.monotonic() + 0.02
         for _ in range(limit):
+            if out and time.monotonic() >= deadline:
+                break
             msg = self.conn.recv_match(blocking=False)
             if msg is None:
                 break
@@ -324,7 +361,7 @@ class MavlinkLink:
                 if not self._accept_hb(msg):
                     continue
                 self.last_heartbeat = time.time()
-                self.armed = bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED)
+                self._note_armed(bool(msg.base_mode & mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED))
                 try:
                     self.mode = mavutil.mode_string_v10(msg)
                 except Exception:
@@ -338,6 +375,9 @@ class MavlinkLink:
                 self.lat = lat
                 self.lon = lon
                 self.alt_m = msg.alt / 1000.0
+                self.vn_m_s = msg.vx / 100.0
+                self.ve_m_s = msg.vy / 100.0
+                self.vd_m_s = msg.vz / 100.0
                 if rel >= 0.5 or self.relative_alt_m < 2.0:
                     self.relative_alt_m = rel
             elif t == "VFR_HUD":
@@ -349,17 +389,18 @@ class MavlinkLink:
                 flags = int(msg.flags)
                 self.ekf_pos_ok = bool(flags & (8 | 16 | 256 | 512))
             elif t == "COMMAND_ACK":
-                if int(getattr(msg, "command", 0)) in (
+                cmd = int(getattr(msg, "command", 0))
+                result = int(getattr(msg, "result", -1))
+                if cmd == mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM:
+                    self.arm_result = result
+                elif cmd == mavutil.mavlink.MAV_CMD_NAV_TAKEOFF:
+                    self.takeoff_result = result
+                if cmd in (
                     mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM,
                     mavutil.mavlink.MAV_CMD_NAV_TAKEOFF,
                     mavutil.mavlink.MAV_CMD_DO_SET_MODE,
                 ):
-                    log.info(
-                        "sysid %s ACK cmd=%s result=%s",
-                        self.sysid,
-                        msg.command,
-                        msg.result,
-                    )
+                    log.info("sysid %s ACK cmd=%s result=%s", self.sysid, cmd, result)
             elif t == "STATUSTEXT":
                 txt = (
                     msg.text
@@ -368,8 +409,23 @@ class MavlinkLink:
                 )
                 if "using GPS" in txt:
                     self.ekf_pos_ok = True
-                if any(k in txt for k in ("PreArm", "Arm:", "takeoff", "Takeoff", "EKF", "GPS", "GUIDED", "Arming")):
+                if any(k in txt for k in ("PreArm", "Arm:", "takeoff", "Takeoff", "EKF", "GPS", "GUIDED", "Arming", "follow", "Follow", "Flight mode", "swarm")):
                     log.info("sysid %s %s", self.sysid, txt[:80])
+
+    def _note_armed(self, armed: bool) -> None:
+        """Un heartbeat désarmé isolé ne doit pas couper un décollage."""
+        now = time.time()
+        if armed:
+            self.armed = True
+            self._disarm_since = 0.0
+            return
+        if not self.armed:
+            return
+        if self._disarm_since == 0.0:
+            self._disarm_since = now
+        elif now - self._disarm_since >= 1.2:
+            self.armed = False
+            self._disarm_since = 0.0
 
     def linked(self, max_age_s: float = HB_OK_S) -> bool:
         return self.socket_alive() and self.last_heartbeat > 0 and (time.time() - self.last_heartbeat) < max_age_s
@@ -394,12 +450,16 @@ class MavlinkLink:
         return self.conn
 
     def _io(self, fn: Callable[[], None]) -> None:
+        self._tune_socket()
         try:
             fn()
         except (ConnectionResetError, BrokenPipeError):
             self._recover_socket()
         except OSError as e:
             err = getattr(e, "errno", None)
+            # 11/35: buffer plein, on n'attend pas — le tick doit continuer à lire
+            if err in (11, 35):
+                return
             if err in (104, 32, 54):
                 self._recover_socket()
             else:
@@ -450,6 +510,7 @@ class MavlinkLink:
                 alt,
             )
 
+        self.takeoff_result = None
         self._io(send)
         log.info("sysid %s TAKEOFF %.1fm", self.sysid, alt_m)
 
@@ -469,7 +530,26 @@ class MavlinkLink:
     def disarm(self) -> None:
         self._cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
 
-    _COPTER_MODES = {"STABILIZE": 0, "GUIDED": 4, "LOITER": 5, "RTL": 6, "LAND": 9, "POSHOLD": 16}
+    def crash(self) -> None:
+        """Chute SITL : poussée nulle, piqué, flight termination."""
+        self.set_param("SIM_ENGINE_MUL", 0.0)
+        self.set_param("SIM_ENGINE_FAIL", 1.0)
+        term = getattr(mavutil.mavlink, "MAV_CMD_DO_FLIGHTTERMINATION", 185)
+        self._cmd(term, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        self._cmd(mavutil.mavlink.MAV_CMD_COMPONENT_ARM_DISARM, 0.0, 21196.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+        pitch = math.radians(-75.0)
+        half = pitch / 2.0
+        q = [math.cos(half), 0.0, math.sin(half), 0.0]
+
+        def send() -> None:
+            m = self._master()
+            # ignore body rates ; attitude + thrust 0
+            m.mav.set_attitude_target_send(0, self.sysid, 1, 0b00000111, q, 0.0, 0.0, 0.0, 0.0)
+
+        self._io(send)
+        log.info("sysid %s CRASH SITL", self.sysid)
+
+    _COPTER_MODES = {"STABILIZE": 0, "GUIDED": 4, "LOITER": 5, "RTL": 6, "LAND": 9, "POSHOLD": 16, "FOLLOW": 23}
     _PLANE_MODES = {"MANUAL": 0, "FBWA": 5, "AUTO": 10, "RTL": 11, "LOITER": 12, "TAKEOFF": 13, "GUIDED": 15}
 
     def set_mode(self, mode: str, min_period_s: float = 1.0) -> bool:
@@ -490,11 +570,11 @@ class MavlinkLink:
 
         def send() -> None:
             # set_mode_send seul — DO_SET_MODE en double flood → ACK FAILED
-            m.mav.set_mode_send(
-                self.sysid,
-                mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED,
-                int(mode_id),
-            )
+            # Sans SAFETY_ARMED, ArduPilot désarme sur le SET_MODE.
+            base = mavutil.mavlink.MAV_MODE_FLAG_CUSTOM_MODE_ENABLED
+            if self.armed:
+                base |= mavutil.mavlink.MAV_MODE_FLAG_SAFETY_ARMED
+            m.mav.set_mode_send(self.sysid, base, int(mode_id))
 
         self._io(send)
         return self.socket_alive()
@@ -541,6 +621,80 @@ class MavlinkLink:
                 0,
                 0,
             )
+
+        self._io(send)
+
+    def feed_target_position(
+        self,
+        sysid: int,
+        lat: float,
+        lon: float,
+        alt_amsl_m: float,
+        rel_alt_m: float,
+        vn: float,
+        ve: float,
+        vd: float,
+        hdg_deg: float,
+    ) -> None:
+        """GLOBAL_POSITION_INT au sysid de la cible — AP_Follow le consomme."""
+
+        def send() -> None:
+            mav = self._master().mav
+            prev = mav.srcSystem
+            hdg = int(hdg_deg * 100)
+            if hdg < 0 or hdg > 36000:
+                hdg = 65535
+            try:
+                mav.srcSystem = int(sysid) & 0xFF
+                mav.global_position_int_send(
+                    int(time.monotonic() * 1000) & 0xFFFFFFFF,
+                    int(lat * 1e7),
+                    int(lon * 1e7),
+                    int(alt_amsl_m * 1000),
+                    int(rel_alt_m * 1000),
+                    int(vn * 100),
+                    int(ve * 100),
+                    int(vd * 100),
+                    hdg,
+                )
+            finally:
+                mav.srcSystem = prev
+
+        self._io(send)
+
+    def send_tunnel(self, payload_type: int, payload: bytes) -> None:
+        """MAVLink2 TUNNEL (id 385, crc 147). Le dialecte pymavlink ne le connaît pas."""
+
+        def send() -> None:
+            from pymavlink.generator.mavcrc import x25crc
+
+            mav = self._master().mav
+            body = bytearray(133)
+            struct.pack_into("<H", body, 0, payload_type & 0xFFFF)
+            body[2] = self.sysid & 0xFF
+            body[3] = 1
+            body[4] = min(len(payload), 128)
+            body[5 : 5 + body[4]] = payload[: body[4]]
+            seq = int(getattr(mav, "seq", 0)) & 0xFF
+            mav.seq = (seq + 1) & 0xFF
+            header = bytes(
+                [
+                    133,
+                    0,
+                    0,
+                    seq,
+                    int(mav.srcSystem) & 0xFF,
+                    int(mav.srcComponent) & 0xFF,
+                    385 & 0xFF,
+                    (385 >> 8) & 0xFF,
+                    0,
+                ]
+            )
+            crc = x25crc()
+            crc.accumulate(header)
+            crc.accumulate(bytes(body))
+            crc.accumulate(bytes([147]))
+            self._master().write(bytes([0xFD]) + header + bytes(body) + struct.pack("<H", crc.crc))
 
         self._io(send)
 
