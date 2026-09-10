@@ -33,6 +33,7 @@ class Geometry:
     alt_m: float | None = None
     formation: str = "circle"
     spacing_m: float = 35.0
+    view: dict[str, float] | None = None
 
 
 @dataclass
@@ -60,6 +61,7 @@ class Objective:
                 "alt_m": self.geometry.alt_m,
                 "formation": self.geometry.formation,
                 "spacing_m": self.geometry.spacing_m,
+                "view": self.geometry.view,
             },
             "assigned_sysids": self.assigned_sysids,
             "progress": {"arrived": arrived, "assigned": total},
@@ -104,8 +106,6 @@ def validate_target(body: dict[str, Any]) -> dict[str, Any]:
     geom = body.get("geometry") or {}
     if mission in ("loiter", "goto") and not geom.get("center") and not geom.get("points"):
         raise ValueError("geometry requise")
-    if mission == "patrol" and not geom.get("points"):
-        raise ValueError("geometry.points requis pour patrol")
     return {
         "mission": mission,
         "geometry": geom,
