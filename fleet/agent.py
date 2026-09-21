@@ -6,9 +6,11 @@ from dataclasses import dataclass
 
 from fleet.formation import FormationKind, normalize, offsets
 from fleet.geo import LatLon, distance_m, offset_m, point_on_circle
-from fleet.mesh_net import push_apart
+from fleet.pursue import GROUND_SYSID, TargetFix, configure_intercept
+from fleet.mesh_net import SAT_MESH, push_apart
 from fleet.mission import FlightPhase, MissionKind, Objective
-from fleet.speeds import plane_cruise_m_s  # apply via orch / assign
+from fleet.speeds import converge_speed, plane_cruise_m_s
+from fleet.takeoff import reset_climb, tick_copter_climb, tick_plane_climb
 
 
 @dataclass
@@ -37,6 +39,7 @@ class AgentState:
     _guided: bool = False
     _airborne_latched: bool = False
     _last_takeoff_cmd: float = 0.0
+    _climb_ref_alt: float = 0.0
     _last_nav: float = 0.0
     sim_alt_m: float = 0.0
     pad: LatLon | None = None
@@ -44,10 +47,24 @@ class AgentState:
     satcom: bool = False
     mesh_reachable: bool = True
     mesh_peers: int = 0
+    mesh_id: int = SAT_MESH
+    parent_mesh_id: int = SAT_MESH
+    mesh_relay: bool = False
+    mind_rule: str = ""
+    _rf: list | None = None
     _sep: list | None = None
     _gw_lat: float | None = None
     _gw_lon: float | None = None
     _search_angle: float = 0.0
+    crashed: bool = False
+    _crash_cmd: float = 0.0
+    ground_id: str | None = None
+    engage_sysid: int | None = None
+    batt_pct: float = 100.0
+    batt_rtl: bool = False
+    _last_spd: float = 0.0
+    _follow_sysid: int = 0
+    rtl_hold: bool = False
 
     def to_dict(self) -> dict:
         return {
@@ -61,6 +78,15 @@ class AgentState:
             "dist_to_slot_m": round(self.dist_to_slot_m, 1),
             "target_alt_m": self.target_alt_m,
             "formation": self.formation_kind,
+            "crashed": self.crashed,
+            "ground_id": self.ground_id,
+            "engage_sysid": self.engage_sysid,
+            "mesh_id": self.mesh_id,
+            "mesh_relay": self.mesh_relay,
+            "mind_rule": self.mind_rule,
+            "batt_pct": round(self.batt_pct, 1),
+            "batt_rtl": self.batt_rtl,
+            "rtl_hold": self.rtl_hold,
         }
 
 
@@ -82,9 +108,15 @@ def assign_slots(
         if i < len(offs):
             a.formation_e, a.formation_n = offs[i]
         a.arrived = False
+        a.ground_id = None
+        a.engage_sysid = None
+        a.mesh_id = SAT_MESH
+        a.parent_mesh_id = SAT_MESH
+        a.mesh_relay = False
+        a.mind_rule = ""
+        a._follow_sysid = 0
         if a.phase == FlightPhase.GROUND:
-            a._takeoff_sent = False
-            a._airborne_latched = False
+            reset_climb(a)
         a._guided = False
 
 
@@ -119,8 +151,7 @@ def slot_position(
         heading = agent.orbit_angle + math.pi / 2
         return _slot_from_anchor(anchor, heading, agent)
     if mission == "converge" and target_pos:
-        heading = agent.formation_heading
-        return _slot_from_anchor(target_pos, heading, agent)
+        return LatLon(target_pos.lat, target_pos.lon, target_pos.alt_m)
     if mission == "hold":
         anchor = LatLon(home.lat, home.lon, agent.target_alt_m)
         return _slot_from_anchor(anchor, agent.formation_heading, agent)
@@ -128,7 +159,40 @@ def slot_position(
 
 
 def _mesh_commandable(agent: AgentState) -> bool:
-    return bool(agent.satcom or agent.mesh_reachable)
+    if agent.satcom or agent.mesh_reachable:
+        return True
+    return agent.mesh_id != SAT_MESH and agent.mission is not None
+
+
+def _has_target(agent: AgentState) -> bool:
+    return bool(agent.ground_id or agent.engage_sysid)
+
+
+def _lost_swarm(agent: AgentState) -> bool:
+    return not agent.satcom and not agent.mesh_reachable
+
+
+def _rtl_no_land(agent: AgentState, link, home: LatLon, now: float) -> None:
+    """Retour pad à l'altitude de croisière. Pas de LAND — réalloc dès le mesh."""
+    agent.rtl_hold = True
+    mode = (link.mode or "").upper()
+    if agent.vehicle == "copter":
+        if mode != "GUIDED":
+            agent._follow_sysid = 0
+            link.set_guided()
+            return
+    elif mode != "GUIDED":
+        link.set_mode("GUIDED")
+        return
+    if now - agent._last_nav < 0.25:
+        return
+    agent._last_nav = now
+    pad = agent.pad or home
+    alt = agent.target_alt_m
+    if agent.vehicle == "plane":
+        link.reposition(pad.lat, pad.lon, alt, 80.0)
+    else:
+        link.set_position(pad.lat, pad.lon, alt)
 
 
 def _search_signal(agent: AgentState, link, now: float) -> None:
@@ -174,9 +238,8 @@ def tick_agent(
     target_pos: LatLon | None,
     now: float,
     swarm_launched: bool = True,
+    target_fix: TargetFix | None = None,
 ) -> None:
-    if relative_alt >= 2.5:
-        agent._airborne_latched = True
     if not agent._airborne_latched and relative_alt < 2.0 and not agent._takeoff_sent:
         agent.phase = FlightPhase.GROUND
     elif relative_alt < agent.target_alt_m * 0.85 and not agent._airborne_latched:
@@ -189,18 +252,14 @@ def tick_agent(
     if not link.linked():
         return
 
-    # hors chemin RF vers SAT : UI ignorée ; en l'air → cherche le signal
-    if not _mesh_commandable(agent):
-        if relative_alt >= 2.5 or agent._airborne_latched:
-            agent._airborne_latched = True
-            agent.phase = FlightPhase.AIRBORNE
-            if (link.mode or "").upper() != "GUIDED":
-                if agent.vehicle == "copter":
-                    link.set_guided()
-                else:
-                    link.set_mode("GUIDED")
-                return
-            _search_signal(agent, link, now)
+    if agent.crashed:
+        agent.phase = FlightPhase.AIRBORNE if relative_alt >= 2.5 else FlightPhase.GROUND
+        return
+
+    if agent.batt_rtl:
+        agent.phase = FlightPhase.AIRBORNE if relative_alt >= 2.5 or agent._airborne_latched else FlightPhase.GROUND
+        if (link.mode or "").upper() != "RTL":
+            link.set_mode("RTL", min_period_s=1.0)
         return
 
     if not swarm_launched:
@@ -217,67 +276,65 @@ def tick_agent(
             if link.armed and not agent._landing_sent:
                 link.disarm()
                 agent._landing_sent = True
-            agent._takeoff_sent = False
-            agent._airborne_latched = False
+            reset_climb(agent)
             agent._guided = False
         return
 
     agent._landing_sent = False
-    if relative_alt >= 2.5:
-        agent._airborne_latched = True
+    if agent.vehicle == "copter":
+        if tick_copter_climb(agent, link, relative_alt, now):
+            return
+    elif tick_plane_climb(agent, link, relative_alt, now):
+        return
+
+    # hors swarm + plus de cible → RTL sans atterrir ; mesh revient → mind réalloue
+    if _lost_swarm(agent) and not _has_target(agent):
+        _rtl_no_land(agent, link, home, now)
+        return
+    if agent.rtl_hold:
+        agent.rtl_hold = False
+
+    # hors chemin RF vers SAT : mission ignorée ; en l'air → cherche le signal
+    if not _mesh_commandable(agent) and not _has_target(agent):
+        if (link.mode or "").upper() != "GUIDED":
+            if agent.vehicle == "copter":
+                link.set_guided()
+            else:
+                link.set_mode("GUIDED")
+            return
+        _search_signal(agent, link, now)
+        return
 
     mode = (link.mode or "").upper()
     if agent.vehicle == "copter":
-        # Arm en STABILIZE (fiable SITL), puis GUIDED + takeoff
-        gps_fix = abs(getattr(link, "lat", 0) or 0) > 1e-4 and abs(getattr(link, "lon", 0) or 0) > 1e-4
-        try:
-            pos_ok = link.position_ok() or gps_fix
-        except Exception:
-            pos_ok = gps_fix
-        if not link.armed:
-            # après 1er takeoff : rester GUIDED + re-arm (STABILIZE annule le climb)
-            if agent._takeoff_sent:
-                if mode != "GUIDED":
-                    link.set_guided()
-                link.arm(force=True)
+        # FOLLOW seulement après la montée : avant, il fige le quad à quelques mètres.
+        if agent.mission == "converge":
+            mind_on = bool((cfg.get("mind") or {}).get("enabled", True))
+            if mind_on:
+                want = GROUND_SYSID if agent.ground_id else (agent.engage_sysid or 255)
+            else:
+                want = 255
+            if agent._follow_sysid != want:
+                configure_intercept(link, want)
+                agent._follow_sysid = want
+            if mode != "FOLLOW":
+                link.set_mode("FOLLOW")
+                agent._guided = False
                 return
-            if mode != "STABILIZE":
-                link.set_mode("STABILIZE")
-                return
-            if not pos_ok:
-                return
-            link.arm(force=True)
-            return
-        if mode != "GUIDED":
+        elif mode != "GUIDED":
+            agent._follow_sysid = 0
             link.set_guided()
             agent._guided = False
             return
-        agent._guided = True
+        else:
+            agent._guided = True
+    elif mode != "GUIDED":
+        link.set_mode("GUIDED")
+        return
     else:
-        if mode in ("INITIALISING", ""):
-            return
-        if relative_alt < 8.0 and mode != "TAKEOFF" and not agent._airborne_latched:
-            link.set_mode("TAKEOFF")
-        elif (relative_alt >= 8.0 or agent._airborne_latched) and mode != "GUIDED":
-            link.set_mode("GUIDED")
-        if not link.armed:
-            link.arm()
-            return
-        agent._guided = mode == "GUIDED"
+        agent._guided = True
 
     pad = agent.pad or home
-    # GPI peut flasher à 0 — une fois décollé, ne plus re-locker sur le pad
-    on_pad = (not agent._airborne_latched) and relative_alt < 2.5
-    if on_pad:
-        if agent.vehicle == "plane":
-            link.set_mode("TAKEOFF")
-            return
-        # NAV_TAKEOFF seul — set_position pendant TakeOff annule le climb
-        if not agent._takeoff_sent or (now - agent._last_takeoff_cmd) > 12.0:
-            link.takeoff(agent.target_alt_m)
-            agent._last_takeoff_cmd = now
-            agent._takeoff_sent = True
-        return
 
     if not agent.mission:
         if now - agent._last_nav >= 0.2:
@@ -294,6 +351,21 @@ def tick_agent(
     # formation_heading : figé / sync orch (pas recalculé ici — sinon créneau tourne)
 
     if agent.mission in ("orbit", "converge", "hold"):
+        if (
+            agent.vehicle == "copter"
+            and agent.mission == "converge"
+            and agent._airborne_latched
+        ):
+            # ArduPilot FOLLOW tient la cible. Pas de set_position ici.
+            if target_fix is not None:
+                ref = LatLon(target_fix.lat, target_fix.lon, target_fix.rel_alt_m)
+                agent.dist_to_slot_m = distance_m(pos, ref)
+                hit = float((cfg.get("converge") or {}).get("hit_m", agent.arrive_m))
+                agent.arrived = agent.dist_to_slot_m <= hit
+            if now - agent._last_spd >= 1.0:
+                agent._last_spd = now
+                converge_speed(link, agent.vehicle, cfg)
+            return
         if now - agent._last_nav < 0.2:
             slot = slot_position(agent, home, cfg, target_pos)
             agent.dist_to_slot_m = distance_m(pos, slot)
@@ -308,6 +380,9 @@ def tick_agent(
             relative_alt >= agent.target_alt_m * 0.7 or agent._airborne_latched
         ) and agent.dist_to_slot_m <= agent.arrive_m
         slot = _maybe_separate(agent, slot, cfg)
+        if agent.mission == "converge" and now - agent._last_spd >= 1.0:
+            agent._last_spd = now
+            converge_speed(link, agent.vehicle, cfg)
         if agent.vehicle == "copter":
             link.set_position(slot.lat, slot.lon, agent.target_alt_m)
         else:
