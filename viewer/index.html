@@ -23,11 +23,14 @@
       <button type="button" data-role="ops" aria-pressed="true"><kbd>3</kbd>OPS</button>
       <button type="button" data-role="tgt" aria-pressed="false"><kbd>4</kbd>TGT</button>
       <button type="button" data-role="sys" aria-pressed="false"><kbd>5</kbd>SYS</button>
+      <button type="button" data-role="setup" aria-pressed="false"><kbd>6</kbd>SETUP</button>
+      <button type="button" data-role="mind" aria-pressed="false"><kbd>7</kbd>MIND</button>
     </nav>
     <div class="hud">
       <div class="chip"><span class="k">LNK</span><span id="stat-links" class="v">—</span></div>
       <div class="chip"><span class="k">SITL</span><span id="stat-sitl" class="v">—</span></div>
       <div class="chip"><span class="k">MESH</span><span id="stat-mesh" class="v">—</span></div>
+      <div class="chip" id="chip-mind"><span class="k">MIND</span><span id="stat-mind" class="v">—</span></div>
       <div class="chip chip-tgt"><span class="k">CIBLE</span><span id="stat-target" class="v">—</span></div>
       <div class="chip"><span class="k">SIM</span><span id="stat-ratio" class="v">1.0×</span></div>
       <div class="chip chip-sel"><span class="k">SEL</span><span id="stat-selection" class="v">—</span></div>
@@ -47,6 +50,14 @@
       </aside>
     </div>
     <aside class="dock bracket">
+      <div
+        id="dock-resizer"
+        class="dock-resizer"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Largeur du panneau"
+        title="Glisser : élargir le panneau. Double-clic : 400 px"
+      ></div>
       <header class="dock-head">
         <h1 id="dock-title">OPS — ESSAIM</h1>
         <p id="dock-duty" class="duty">Quads et avions amis. La cible ★ n’est pas commandée ici.</p>
@@ -75,12 +86,19 @@
         </div>
         <h2>Guidage</h2>
         <div class="btn-row">
-          <button type="button" data-target="patrol">Patrouille</button>
+          <button type="button" data-target="patrol" class="active">Patrouille</button>
           <button type="button" data-target="loiter">Loiter</button>
-          <button type="button" data-target="goto" class="active">Aller à</button>
+          <button type="button" data-target="goto">Aller à</button>
         </div>
         <button type="button" id="btn-target-apply" class="primary-target">Engager guidage</button>
-        <p class="hint">1. Décollage · 2. clic carte · 3. mode · 4. Engager. L’essaim ne bouge pas.</p>
+        <p class="hint">Patrouille = errance dans l’écran, auto. Loiter / Aller à : clic carte puis Engager.</p>
+        <h2>Au sol</h2>
+        <div class="btn-row">
+          <button type="button" id="btn-add-radar">Radar</button>
+          <button type="button" id="btn-add-factory">Usine</button>
+        </div>
+        <p id="ground-hint" class="hint">Type, puis clic carte. Sélection = cible du « Traitement autonome des cibles ».</p>
+        <div id="ground-list" class="scroll ground-list"></div>
       </section>
 
       <section id="sec-ops" class="station" data-stations="ops">
@@ -92,7 +110,7 @@
         <h2>Mission</h2>
         <div class="btn-row">
           <button type="button" data-mission="orbit">Orbite</button>
-          <button type="button" data-mission="converge">Converger ★</button>
+          <button type="button" data-mission="converge">Traitement autonome des cibles</button>
           <button type="button" data-mission="hold">Tenir</button>
         </div>
         <h2>Formation</h2>
@@ -122,7 +140,31 @@
         <div class="btn-row">
           <button type="button" id="btn-mesh-toggle" class="active">Mesh ON</button>
         </div>
-        <p id="mesh-summary" class="hint">Tirets bleus = bus multicast. Cible exclue.</p>
+        <p id="mesh-summary" class="hint">Tirets bleus = mesh SAT. Violet = sous-mesh. Cible exclue.</p>
+      </section>
+
+      <section id="sec-mind" class="station grow-list" data-stations="mind" hidden>
+        <h2>OpenRouter</h2>
+        <p id="mind-status" class="hint">—</p>
+        <p id="mind-meta" class="mind-meta">—</p>
+        <h2>Sessions SITL</h2>
+        <div id="mind-sessions" class="scroll mind-list"></div>
+        <h2>Appels HTTP</h2>
+        <div id="mind-calls" class="scroll mind-list mind-calls"></div>
+        <p class="hint">Un POST à la fois. Phrase CMD et sessions mind partagent le verrou. Pas de clé = règles locales, zéro appel.</p>
+      </section>
+
+      <section id="sec-setup" class="station" data-stations="setup" hidden>
+        <h2>Batteries</h2>
+        <label class="field">Capacité Wh<input id="batt-wh" type="number" min="10" max="100000" step="10" /></label>
+        <label class="field">Conso quad W<input id="batt-copter" type="number" min="1" max="20000" step="10" /></label>
+        <label class="field">Conso avion W<input id="batt-plane" type="number" min="1" max="20000" step="10" /></label>
+        <label class="field">RTL sous %<input id="batt-rtl" type="number" min="5" max="80" step="1" /></label>
+        <div class="btn-row">
+          <button type="button" id="btn-batt-save" class="primary">Appliquer</button>
+          <button type="button" id="btn-batt-charge">Recharger</button>
+        </div>
+        <p class="hint">Décharge en l’air seulement. Sous le seuil le drone passe en RTL et n’accepte plus d’ordre.</p>
       </section>
 
       <section id="sec-obj" class="station grow-list" data-stations="sit cmd ops">
@@ -130,7 +172,7 @@
         <div id="objectives-list" class="scroll"></div>
       </section>
 
-      <section id="sec-forces" class="station forces" data-stations="sit cmd ops tgt sys">
+      <section id="sec-forces" class="station forces" data-stations="sit cmd ops tgt sys setup mind">
         <h2 class="row-title">
           <span id="tracks-label">Pistes</span>
           <select id="drone-filter" aria-label="Filtrer par objectif"><option value="">Tous</option></select>
@@ -149,8 +191,10 @@
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="/viewer/dev_reload.js"></script>
   <script src="/viewer/status.js"></script>
+  <script src="/viewer/mind.js"></script>
   <script src="/viewer/view3d.js"></script>
   <script src="/viewer/stations.js"></script>
+  <script src="/viewer/setup.js"></script>
   <script src="/viewer/map.js"></script>
 </body>
 </html>

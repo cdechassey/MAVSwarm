@@ -25,6 +25,7 @@ const View3D = (() => {
   resize();
 
   function color(d) {
+    if (d.crashed) return "#8b9384";
     if (d.role === "target") return "#ff6666";
     if (d.vehicle === "plane") return "#6eb8ff";
     return "#6ecf7a";
@@ -83,7 +84,7 @@ const View3D = (() => {
       ctx.fillStyle = g;
       ctx.fillRect(x, y, bw, bh);
 
-      ctx.strokeStyle = d.ready_to_fly ? "#6bcf7f" : "#ff6b6b";
+      ctx.strokeStyle = d.crashed ? "#8b9384" : d.ready_to_fly ? "#6bcf7f" : "#ff6b6b";
       ctx.lineWidth = 1;
       ctx.strokeRect(x, y, bw, bh);
 

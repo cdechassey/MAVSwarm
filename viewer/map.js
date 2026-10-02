@@ -8,10 +8,12 @@
   let displayDrones = [];
   let state = { drones: [], objectives: [], home: {}, target_sysid: 100, target_sysids: [100], mesh: { links: [] } };
   let pendingMission = null;
-  let pendingTarget = null;
+  let pendingTarget = "patrol";
+  let pendingGround = null;
+  let selectedGroundId = null;
+  let groundLayer = null;
   let pendingFormation = "square";
   const formationSpacingM = 35;
-  let drawPoints = [];
   let orbitCenter = null;
   let orbitRadius = 200;
   let selectedSysids = new Set();
@@ -28,10 +30,18 @@
     droneLayer = L.layerGroup().addTo(map);
     objectiveLayer = L.layerGroup().addTo(map);
     drawLayer = L.layerGroup().addTo(map);
+    groundLayer = L.layerGroup().addTo(map);
     map.on("click", (e) => {
-      if (pendingTarget === "patrol") {
-        drawPoints.push({ lat: e.latlng.lat, lon: e.latlng.lng });
-        redrawDraw();
+      if (pendingGround) {
+        const kind = pendingGround;
+        pendingGround = null;
+        document.querySelectorAll("[data-ground]").forEach((b) => b.classList.remove("active"));
+        const hint = document.getElementById("ground-hint");
+        if (hint) hint.textContent = "Type, puis clic carte. Sélection = cible du « Traitement autonome des cibles ».";
+        post("/api/ground", { kind, lat: e.latlng.lat, lon: e.latlng.lng }).catch((err) => {
+          const box = document.getElementById("ai-error");
+          if (box) box.textContent = err.message;
+        });
         return;
       }
       if (pendingMission === "orbit" || pendingTarget === "loiter" || pendingTarget === "goto") {
@@ -46,11 +56,6 @@
     if (orbitCenter && (pendingMission === "orbit" || pendingTarget)) {
       L.circle([orbitCenter.lat, orbitCenter.lon], { radius: orbitRadius, color: "#6eb5ff" }).addTo(drawLayer);
       L.marker([orbitCenter.lat, orbitCenter.lon]).addTo(drawLayer);
-    }
-    if (drawPoints.length) {
-      const latlngs = drawPoints.map((p) => [p.lat, p.lon]);
-      L.polyline(latlngs, { color: "#c9b458" }).addTo(drawLayer);
-      drawPoints.forEach((p) => L.circleMarker([p.lat, p.lon], { radius: 4, color: "#c9b458" }).addTo(drawLayer));
     }
   }
 
@@ -75,14 +80,14 @@
     const tids = state.target_sysids || [state.target_sysid];
     const isTarget = d.role === "target" || tids.includes(d.sysid);
     const selected = selectedSysids.has(d.sysid);
-    const fill = isTarget ? "#ff5555" : d.vehicle === "plane" ? "#5eb8ff" : "#5ecf7a";
+    const fill = d.crashed ? "#8b9384" : isTarget ? "#ff5555" : d.vehicle === "plane" ? "#5eb8ff" : "#5ecf7a";
     const ring = isTarget
       ? `<circle cx="16" cy="16" r="14" fill="none" stroke="#ffcc00" stroke-width="2"/>`
       : selected
         ? `<circle cx="16" cy="16" r="15" fill="none" stroke="#6eb5ff" stroke-width="2.5"/>`
         : "";
     const rot = typeof hdg === "number" ? `transform:rotate(${hdg}deg)` : "";
-    const cls = selected ? "drone-svg-wrap selected" : "drone-svg-wrap";
+    const cls = "drone-svg-wrap" + (selected ? " selected" : "") + (d.crashed ? " crashed" : "");
     const inner =
       d.vehicle === "plane"
         ? `<path d="M16 3 L19 13 L29 15 L19 17 L21 27 L16 23 L11 27 L13 17 L3 15 L13 13 Z" fill="${fill}" stroke="#fff" stroke-width="1.2"/>`
@@ -102,15 +107,13 @@
     const kind = d.vehicle === "plane" ? "Avion" : "Copter";
     const spd = d.groundspeed_m_s != null ? ` · ${d.groundspeed_m_s.toFixed(1)} m/s` : "";
     const alt = d.alt_m != null ? ` · ${d.alt_m.toFixed(0)} m` : "";
-    const ph = d.phase ? ` · ${d.phase}` : "";
-    const mesh = d.role === "target"
-      ? " · hors mesh"
-      : d.satcom
-        ? " · SAT"
-        : d.mesh_reachable === false
-          ? " · cherche signal"
-          : ` · mesh↔${d.mesh_peers ?? 0}`;
-    return `${kind} #${d.sysid} · ${d.mission || "—"}${alt}${ph}${spd}${mesh}`;
+    const ph = d.crashed ? " · crash" : d.phase ? ` · ${d.phase}` : "";
+    const mesh = StatusPanel.meshLabel(d);
+    const miss = StatusPanel.missionLabel(d.mission);
+    const batt = Number.isFinite(Number(d.batt_pct))
+      ? ` · ${d.batt_rtl ? "RTL " : ""}${Math.round(d.batt_pct)}%`
+      : "";
+    return `${kind} #${d.sysid} · ${miss}${alt}${ph}${spd}${batt}${mesh}`;
   }
 
   function ensureMarker(d) {
@@ -163,10 +166,10 @@
       const p = displayPos(d);
       const prev = motion.get(d.sysid);
       motion.set(d.sysid, {
-        from: prev ? prev.to : p,
+        from: d.crashed ? p : prev ? prev.to : p,
         to: p,
         t0: now,
-        dur: 120,
+        dur: d.crashed ? 1 : 120,
         meta: d,
       });
     });
@@ -193,7 +196,7 @@
           fillOpacity: 0.05,
         }).addTo(objectiveLayer);
       }
-      if (o.kind === "patrol" && g.points?.length) {
+      if (o.kind === "patrol" && g.points?.length && !g.view) {
         L.polyline(g.points.map((p) => [p.lat, p.lon]), { color: colorForState(o.state), dashArray: "4 4" }).addTo(
           objectiveLayer
         );
@@ -232,14 +235,15 @@
       const age = link.age_ms ?? 3000;
       const fresh = Math.max(0.35, 1 - age / 5000);
       const kind = link.kind || "mesh";
-      const color = kind === "relay" ? "#c9b458" : kind === "direct" ? "#ff8c5a" : "#6eb5ff";
-      const weight = (kind === "mesh" ? 2.5 : 3) + fresh;
+      const color =
+        kind === "relay" ? "#c9b458" : kind === "submesh" ? "#9b8cff" : kind === "direct" ? "#ff8c5a" : "#6eb5ff";
+      const weight = (kind === "mesh" || kind === "submesh" ? 2.5 : 3) + fresh;
       const opacity = 0.55 + fresh * 0.4;
       window.L.polyline([pa, pb], {
         color,
         weight,
         opacity,
-        dashArray: kind === "mesh" ? "6 8" : kind === "relay" ? "2 4" : null,
+        dashArray: kind === "submesh" ? "4 5" : kind === "mesh" ? "6 8" : kind === "relay" ? "2 4" : null,
         interactive: false,
         renderer: map._renderer || undefined,
       }).addTo(meshLayer);
@@ -260,8 +264,9 @@
       const marker = ensureMarker(d);
       marker.setLatLng([lat, lon]);
       const sel = selectedSysids.has(sysid);
-      if (marker._sel !== sel) {
-        marker._sel = sel;
+      const look = `${sel ? 1 : 0}|${d.crashed ? 1 : 0}|${d.vehicle}|${d.role || ""}`;
+      if (marker._look !== look) {
+        marker._look = look;
         marker.setIcon(
           L.divIcon({
             className: "drone-marker-icon",
@@ -277,8 +282,8 @@
         if (wrap && d.hdg != null) wrap.style.transform = `rotate(${d.hdg}deg)`;
       }
       marker.setTooltipContent(tooltipText(d));
-      marker.setZIndexOffset((d.role === "target" ? 500 : 100) + (sel ? 200 : 0));
-      pushTrail(sysid, lat, lon, d.vehicle);
+      marker.setZIndexOffset((d.crashed ? 40 : d.role === "target" ? 500 : 100) + (sel ? 200 : 0));
+      if (!d.crashed) pushTrail(sysid, lat, lon, d.vehicle);
     });
     updateMeshLinks();
     View3D.update({ ...state, drones: displayDrones.length ? displayDrones : state.drones });
@@ -310,7 +315,70 @@
       document.getElementById("btn-target-land")?.classList.toggle("active", !s.target_launched);
     }
     updateMarkers();
+    renderGround(s.ground || []);
     StatusPanel.update(s);
+  }
+
+  function groundIcon(site) {
+    const color = site.destroyed ? "#666" : site.kind === "factory" ? "#d07040" : "#e0b15a";
+    const mark = site.kind === "factory"
+      ? `<rect x="7" y="14" width="14" height="10" fill="${color}"/><rect x="17" y="6" width="3" height="8" fill="${color}"/>`
+      : `<circle cx="16" cy="16" r="4" fill="${color}"/><path d="M16 6 A10 10 0 0 1 26 16" fill="none" stroke="${color}" stroke-width="2"/><path d="M16 10 A6 6 0 0 1 22 16" fill="none" stroke="${color}" stroke-width="2"/>`;
+    return L.divIcon({
+      className: "ground-marker",
+      html: `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" width="26" height="26">${mark}</svg>`,
+      iconSize: [26, 26],
+      iconAnchor: [13, 13],
+    });
+  }
+
+  let groundKey = "";
+
+  function renderGround(sites) {
+    if (!groundLayer) return;
+    const key = sites
+      .map((s) => `${s.id}:${s.destroyed ? 1 : 0}:${s.lat}:${s.lon}:${s.id === selectedGroundId ? 1 : 0}`)
+      .join("|");
+    if (key === groundKey) return;
+    groundKey = key;
+    groundLayer.clearLayers();
+    const list = document.getElementById("ground-list");
+    if (list) list.innerHTML = "";
+    if (selectedGroundId && !sites.some((s) => s.id === selectedGroundId && !s.destroyed)) {
+      selectedGroundId = null;
+    }
+    sites.forEach((site) => {
+      const marker = L.marker([site.lat, site.lon], { icon: groundIcon(site), zIndexOffset: 400 });
+      marker.bindTooltip(`${site.name}${site.destroyed ? " · détruit" : ""}`, { permanent: false });
+      marker.on("click", (ev) => {
+        L.DomEvent.stopPropagation(ev);
+        if (!site.destroyed) selectedGroundId = site.id;
+        renderGround(state.ground || []);
+      });
+      marker.addTo(groundLayer);
+      if (!list) return;
+      const row = document.createElement("div");
+      row.className = `ground-row ${site.kind}${site.destroyed ? " destroyed" : ""}${site.id === selectedGroundId ? " selected" : ""}`;
+      row.innerHTML = `<span class="grow">${site.name}</span><span>${site.destroyed ? "détruit" : site.kind === "radar" ? "radar" : "usine"}</span>`;
+      const rm = document.createElement("button");
+      rm.type = "button";
+      rm.className = "tiny";
+      rm.textContent = "retirer";
+      rm.addEventListener("click", (ev) => {
+        ev.stopPropagation();
+        post("/api/ground/remove", { id: site.id }).catch((err) => {
+          const box = document.getElementById("ai-error");
+          if (box) box.textContent = err.message;
+        });
+      });
+      row.appendChild(rm);
+      row.addEventListener("click", () => {
+        if (site.destroyed) return;
+        selectedGroundId = selectedGroundId === site.id ? null : site.id;
+        renderGround(state.ground || []);
+      });
+      list.appendChild(row);
+    });
   }
 
   function onState(s) {
@@ -359,13 +427,16 @@
       geometry.radius_m = orbitRadius;
     }
     if (mission === "converge") {
-      geometry.center = mapCenter();
+      const site = (state.ground || []).find((g) => g.id === selectedGroundId && !g.destroyed);
+      geometry.center = site ? { lat: site.lat, lon: site.lon } : mapCenter();
       geometry.radius_m = orbitRadius;
+      if (site) geometry.ground_id = site.id;
     }
     geometry.formation = pendingFormation;
     geometry.spacing_m = formationSpacingM;
     const who = selection.kind === "ids" ? `#${selection.ids.join(",")}` : "all";
-    return { selection, mission, geometry, name: `${mission} ${pendingFormation} ${who}` };
+    const label = StatusPanel.missionLabel(mission);
+    return { selection, mission, geometry, name: `${label} ${pendingFormation} ${who}` };
   }
 
   function selectionIsOnlyTarget() {
@@ -378,21 +449,24 @@
     return StatusPanel.getSelection().sysids.includes(state.target_sysid);
   }
 
+  function mapView() {
+    const b = map.getBounds();
+    return { south: b.getSouth(), west: b.getWest(), north: b.getNorth(), east: b.getEast() };
+  }
+
+  let viewT = 0;
+  function pushView() {
+    if (!map) return;
+    clearTimeout(viewT);
+    viewT = setTimeout(() => {
+      post("/api/view", mapView()).catch(() => {});
+    }, 200);
+  }
+
   function buildTargetBody(mission) {
     const geometry = { radius_m: 100 };
     if (mission === "patrol") {
-      geometry.points = drawPoints.length
-        ? drawPoints
-        : state.objectives.find((o) => o.kind === "patrol")?.geometry?.points || [];
-      if (!geometry.points.length) {
-        const h = mapHome();
-        geometry.points = [
-          { lat: h.lat, lon: h.lon + 0.0025 },
-          { lat: h.lat + 0.0018, lon: h.lon + 0.0025 },
-          { lat: h.lat + 0.0018, lon: h.lon },
-          { lat: h.lat, lon: h.lon },
-        ];
-      }
+      geometry.view = mapView();
     } else {
       geometry.center = mapCenter();
     }
@@ -443,10 +517,9 @@
     btn.addEventListener("click", () => {
       pendingTarget = btn.dataset.target;
       pendingMission = null;
-      if (pendingTarget === "patrol") drawPoints = [];
       document.querySelectorAll("[data-target]").forEach((b) => b.classList.toggle("active", b === btn));
       document.querySelectorAll("[data-mission]").forEach((b) => b.classList.remove("active"));
-      // ne pas auto-appliquer : attendre « Appliquer guidage cible »
+      if (pendingTarget === "patrol") applyNow();
     });
   });
 
@@ -544,6 +617,17 @@
       document.getElementById("ai-error").textContent = e.message;
     })
   );
+  document.querySelectorAll("#btn-add-radar, #btn-add-factory").forEach((btn) => {
+    btn.dataset.ground = btn.id === "btn-add-radar" ? "radar" : "factory";
+    btn.addEventListener("click", () => {
+      pendingGround = btn.dataset.ground;
+      pendingTarget = null;
+      document.querySelectorAll("[data-ground]").forEach((b) => b.classList.toggle("active", b === btn));
+      const hint = document.getElementById("ground-hint");
+      if (hint) hint.textContent = pendingGround === "radar" ? "Clic carte : poser un radar." : "Clic carte : poser une usine.";
+    });
+  });
+
   document.getElementById("btn-target-apply")?.addEventListener("click", () =>
     applyTargetGuidance().catch((e) => {
       document.getElementById("ai-error").textContent = e.message;
@@ -598,6 +682,8 @@
   });
 
   initMap();
+  map.on("moveend zoomend", pushView);
+  map.whenReady(pushView);
   orbitCenter = null;
   requestAnimationFrame(animateMarkers);
   if (window.DroneSimuConnectSSE) window.DroneSimuConnectSSE(onState);

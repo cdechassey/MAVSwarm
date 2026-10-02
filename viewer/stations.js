@@ -18,17 +18,27 @@
     },
     tgt: {
       title: "TGT — CIBLE",
-      duty: "Piste ★ hors mesh. Indépendante de l’essaim.",
-      cue: "CLIC CARTE = point ★ puis ENGAGER",
+      duty: "Piste ★ hors mesh, radars et usines au sol.",
+      cue: "CLIC CARTE = point ★, ou poser radar / usine",
     },
     sys: {
       title: "SYS — SYSTÈMES",
       duty: "Effectif, simulateurs, MAVLink, bus mesh. Pas d’ordre de vol.",
       cue: "MAINTENANCE LIAISON",
     },
+    setup: {
+      title: "SETUP — BATTERIES",
+      duty: "Capacité, consommation, seuil RTL. Le SOC est dans la liste.",
+      cue: "RÉGLAGES BATTERIE",
+    },
+    mind: {
+      title: "MIND — OPENROUTER",
+      duty: "Sessions par SITL, règles JSON, file HTTP. Lecture : aucun ordre de vol.",
+      cue: "JOURNAL OPENROUTER — un POST à la fois",
+    },
   };
 
-  const order = ["sit", "cmd", "ops", "tgt", "sys"];
+  const order = ["sit", "cmd", "ops", "tgt", "sys", "setup", "mind"];
 
   function apply(role) {
     if (!ROLES[role]) role = "ops";
@@ -86,6 +96,90 @@
     /* ignore */
   }
   apply(saved);
+
+  const DOCK_MIN = 280;
+  const DOCK_DEFAULT = 400;
+  let dockW = DOCK_DEFAULT;
+
+  function dockMax() {
+    const layout = document.querySelector(".layout");
+    const w = layout?.clientWidth || window.innerWidth;
+    return Math.max(DOCK_MIN, Math.floor(w * 0.72));
+  }
+
+  function setDockW(px, persist) {
+    const w = Math.round(Math.min(dockMax(), Math.max(DOCK_MIN, px)));
+    const changed = w !== dockW;
+    dockW = w;
+    document.documentElement.style.setProperty("--dock-w", `${w}px`);
+    const handle = document.getElementById("dock-resizer");
+    if (handle) {
+      handle.setAttribute("aria-valuenow", String(w));
+      handle.setAttribute("aria-valuemin", String(DOCK_MIN));
+      handle.setAttribute("aria-valuemax", String(dockMax()));
+    }
+    if (persist) {
+      try {
+        localStorage.setItem("gcs-dock-w", String(w));
+      } catch {
+        /* ignore */
+      }
+    }
+    if (changed) window.dispatchEvent(new Event("resize"));
+    return w;
+  }
+
+  function readDockW() {
+    try {
+      const n = Number(localStorage.getItem("gcs-dock-w"));
+      if (Number.isFinite(n) && n >= DOCK_MIN) return n;
+    } catch {
+      /* ignore */
+    }
+    return DOCK_DEFAULT;
+  }
+
+  setDockW(readDockW(), false);
+
+  const resizer = document.getElementById("dock-resizer");
+  if (resizer) {
+    resizer.addEventListener("pointerdown", (ev) => {
+      if (ev.button != null && ev.button !== 0) return;
+      ev.preventDefault();
+      const layout = document.querySelector(".layout");
+      const startW = layout ? layout.getBoundingClientRect().right - ev.clientX : DOCK_DEFAULT;
+      const originX = ev.clientX;
+      document.body.classList.add("dock-resizing");
+      resizer.setPointerCapture(ev.pointerId);
+      const move = (e) => {
+        setDockW(startW + (originX - e.clientX), false);
+      };
+      const up = (e) => {
+        resizer.removeEventListener("pointermove", move);
+        resizer.removeEventListener("pointerup", up);
+        resizer.removeEventListener("pointercancel", up);
+        document.body.classList.remove("dock-resizing");
+        const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dock-w")) || DOCK_DEFAULT;
+        setDockW(cur, true);
+        if (e.pointerId != null) {
+          try {
+            resizer.releasePointerCapture(e.pointerId);
+          } catch {
+            /* déjà relâché */
+          }
+        }
+      };
+      resizer.addEventListener("pointermove", move);
+      resizer.addEventListener("pointerup", up);
+      resizer.addEventListener("pointercancel", up);
+    });
+    resizer.addEventListener("dblclick", () => setDockW(DOCK_DEFAULT, true));
+  }
+  window.addEventListener("resize", () => {
+    if (document.body.classList.contains("dock-resizing")) return;
+    const cur = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--dock-w")) || readDockW();
+    setDockW(cur, false);
+  });
 
   const clock = document.getElementById("hud-clock");
   const tick = () => {

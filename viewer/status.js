@@ -14,6 +14,25 @@ const StatusPanel = (() => {
     return `state-${s}`;
   }
 
+  function missionLabel(kind) {
+    if (kind === "converge") return "Traitement autonome des cibles";
+    return kind || "—";
+  }
+
+  function meshLabel(d) {
+    if (d.crashed) return "";
+    if (d.role === "target" || !isSwarmDrone(d)) return " · hors mesh";
+    if (d.satcom) return " · SAT";
+    if (d.mesh_id) {
+      const rule = d.mind_rule ? ` ${d.mind_rule}` : "";
+      return ` · g${d.mesh_id}${d.mesh_relay ? " relais" : ""}${rule}`;
+    }
+    if (d.rtl_hold) return " · RTL";
+    if (d.mesh_reachable === false) return " · cherche signal";
+    const rule = d.mind_rule ? ` · ${d.mind_rule}` : "";
+    return ` · mesh↔${d.mesh_peers ?? 0}${rule}`;
+  }
+
   function targetIdSet() {
     const ids = stateCache.target_sysids || [stateCache.target_sysid];
     return new Set(ids);
@@ -32,7 +51,8 @@ const StatusPanel = (() => {
   }
 
   function isControllable(d) {
-    if (!isSwarmDrone(d)) return !!d;
+    if (!d || d.batt_rtl || d.crashed) return false;
+    if (!isSwarmDrone(d)) return true;
     return !!d.satcom || d.mesh_reachable !== false;
   }
 
@@ -174,10 +194,10 @@ const StatusPanel = (() => {
       const p = o.progress || { arrived: 0, assigned: 0 };
       const meta = el.querySelector(".meta");
       const form = o.geometry?.formation ? ` · ${o.geometry.formation}` : "";
-      const metaText = `${o.state} · ${o.kind}${form} · ${p.arrived}/${p.assigned}`;
+      const metaText = `${o.state} · ${missionLabel(o.kind)}${form} · ${p.arrived}/${p.assigned}`;
       if (meta.dataset.v !== metaText) {
         meta.dataset.v = metaText;
-        meta.innerHTML = `<span class="${stateClass(o.state)}">${o.state}</span> · ${o.kind}${form} · ${p.arrived}/${p.assigned}`;
+        meta.innerHTML = `<span class="${stateClass(o.state)}">${o.state}</span> · ${missionLabel(o.kind)}${form} · ${p.arrived}/${p.assigned}`;
       }
       const pct = p.assigned ? (100 * p.arrived) / p.assigned : 0;
       const bar = el.querySelector(".progress > span");
@@ -202,18 +222,28 @@ const StatusPanel = (() => {
       const el = ensureDrone(d);
       const swarm = isSwarmDrone(d);
       const controllable = isControllable(d);
+      const lockReason = d.crashed
+        ? "Crash"
+        : d.batt_rtl
+          ? "Batterie basse — RTL"
+          : "Hors mesh, sans SATCOM";
       const cb = el.querySelector(".sel");
       if (cb) {
         cb.disabled = !controllable;
-        cb.title = controllable ? "" : "Hors mesh, sans SATCOM";
+        cb.title = controllable ? "" : lockReason;
         if (!controllable) selectedSysids.delete(+d.sysid);
         cb.checked = selectedSysids.has(+d.sysid);
       }
-      el.title = controllable ? "" : "Hors mesh, sans SATCOM — non commandable";
+      el.title = controllable ? "" : `${lockReason} — non commandable`;
+      el.classList.toggle("crashed", !!d.crashed);
       el.classList.toggle("is-target", !swarm);
       el.classList.toggle("satcom", !!d.satcom);
-      el.classList.toggle("mesh-lost", swarm && d.mesh_reachable === false);
+      el.classList.toggle("mesh-lost", swarm && !d.crashed && d.mesh_reachable === false && !d.mesh_id);
+      el.classList.toggle("submesh", swarm && !!d.mesh_id);
       el.classList.toggle("mesh-tx", !!d.mesh_tx && d.mesh_reachable !== false);
+      const battPct = Number(d.batt_pct);
+      el.classList.toggle("batt-low", Number.isFinite(battPct) && battPct <= (state.battery?.rtl_pct ?? 20));
+      el.classList.toggle("batt-rtl", !!d.batt_rtl);
       const hbAge = d.heartbeat_age_ms ?? -1;
       el.classList.toggle("link-off", !d.linked);
       el.classList.remove("hb-live", "hb-stale", "hb-dead");
@@ -227,19 +257,23 @@ const StatusPanel = (() => {
       rtf.textContent = ready ? "PRÊT" : "PAS PRÊT";
       rtf.className = "rtf " + (ready ? "ready" : "not-ready");
       el.querySelector(".sid").textContent = d.sysid;
-      const miss = d.mission || "—";
+      const miss = missionLabel(d.mission);
+      const phase = d.crashed ? "crash" : d.phase;
       const line = el.querySelector(".line");
       const tel = el.querySelector(".tel");
-      const meshBit = !isSwarmDrone(d)
-        ? " · hors mesh"
-        : d.satcom
-          ? " · SAT"
-          : d.mesh_reachable === false
-            ? " · cherche signal"
-            : ` · mesh↔${d.mesh_peers ?? 0}`;
+      const meshBit = meshLabel(d);
+      const battBit = Number.isFinite(battPct)
+        ? ` · ${d.batt_rtl ? "RTL " : ""}${Math.round(battPct)}%`
+        : "";
+      const g = d.ground_id
+        ? (stateCache.ground || []).find((x) => x.id === d.ground_id)
+        : null;
+      const gndBit = g ? ` · ${g.name}` : d.ground_id ? " · sol" : "";
       const lineText =
-        `${d.vehicle}${d.role === "target" ? " ★" : ""} · ${miss} · ${d.phase}` +
+        `${d.vehicle}${d.role === "target" ? " ★" : ""} · ${miss} · ${phase}` +
+        gndBit +
         meshBit +
+        battBit +
         (d.arrived ? " ✓" : "");
       const arm = d.armed ? "armé" : "moteur off";
       const telText = `alt ${fmt(d.alt_m, 0)} m · cap ${fmt(d.hdg, 0)}° · ${fmt(d.groundspeed_m_s, 1)} m/s · ${arm}` +
@@ -262,6 +296,7 @@ const StatusPanel = (() => {
     if (cue) cue.textContent = extra;
     document.getElementById("stat-ratio").textContent = `${state.stats.realtime_ratio}×`;
     const mesh = state.mesh || {};
+    if (typeof MindPanel !== "undefined") MindPanel.update(state);
     const sm = document.getElementById("stat-mesh");
     if (sm) {
       if (!mesh.enabled) sm.textContent = "OFF";
@@ -293,7 +328,7 @@ const StatusPanel = (() => {
     if (ms && mesh.enabled) {
       ms.textContent =
         `${mesh.mcast || "multicast"} · ${mesh.packets_total || 0} pkts · ` +
-        `${mesh.n_links || 0} liens actifs (sélection filtre les tirets)`;
+        `${mesh.n_links || 0} liens (bleu SAT, violet sous-mesh)`;
     }
     const fs = document.getElementById("fleet-summary");
     if (fs && state.fleet) {
@@ -308,6 +343,7 @@ const StatusPanel = (() => {
     }
     syncDroneSelection({ emit: pruned });
     renderLast = () => update(state);
+    window.dispatchEvent(new CustomEvent("gcs-state", { detail: state }));
   }
 
   document.getElementById("btn-sel-all")?.addEventListener("click", () => {
@@ -360,5 +396,7 @@ const StatusPanel = (() => {
     toggleSysid,
     selectAllSwarm: (drones) => setSelection((drones || []).filter(isSwarmDrone).map((d) => d.sysid)),
     clearSelection: () => setSelection([]),
+    missionLabel,
+    meshLabel,
   };
 })();
