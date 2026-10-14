@@ -6,6 +6,8 @@ import logging
 import math
 import os
 import queue
+import signal
+import socket
 import threading
 import time
 from http import HTTPStatus
@@ -16,9 +18,13 @@ from typing import Any
 import yaml
 
 from fleet.agent import AgentState, assign_slots, bearing_en, slot_position, tick_agent
+from fleet.pursue import GROUND_SYSID, TargetFix, feed_gateway, feed_target, send_ground_designation
+from fleet.battery import drain, load_battery, needs_rtl, save_battery
 from fleet.ai import interpret_phrase
-from fleet.geo import LatLon, distance_m, offset_m
-from fleet.link import MavlinkLink
+from fleet.mind import DEFAULT_RULES, LocalView, Mind, TargetHint, merge_routes, route_mail
+from fleet.geo import LatLon, distance_m
+from fleet.ground import GroundSite, hint_sysid, make_site
+from fleet.link import HB_RESET_S, MavlinkLink, link_heal_action
 from fleet.mission import (
     FlightPhase,
     Geometry,
@@ -39,10 +45,28 @@ from fleet.fleet_spec import (
     sync_config_counts,
 )
 from fleet.mesh import mesh_from_cfg
-from fleet.mesh_net import horiz_m, reachable, rf_neighbors
+from fleet.mesh_net import (
+    SAT_MESH,
+    command_reach,
+    edge_kind,
+    horiz_m,
+    living_gateway,
+    mesh_neighbors,
+    rf_neighbors,
+)
 from fleet.sitl_layout import mavlink_tcp_port, members_sorted, pad_home
 from fleet.speeds import apply_vehicle_speeds
-from fleet.target import TargetController, tick_target
+from fleet.takeoff import reset_climb
+from fleet.target import (
+    TargetController,
+    arm_wander,
+    bind_view,
+    current_goal,
+    maybe_roll_wander,
+    parse_view,
+    tick_target,
+    view_ring,
+)
 
 log = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parents[1]
@@ -56,6 +80,8 @@ class FleetOrchestrator:
         self.objectives: list[Objective] = []
         self.agents: dict[int, AgentState] = {}
         self.targets: dict[int, TargetController] = {}
+        self.ground: dict[str, GroundSite] = {}
+        self._ground_lock = threading.Lock()
         self.links: dict[int, MavlinkLink] = {}
         self._mock_pos: dict[int, LatLon] = {}
         self._lock = threading.Lock()
@@ -64,6 +90,10 @@ class FleetOrchestrator:
         self._last_tick = time.time()
         self.realtime_ratio = 1.0
         self._reconnect_at: dict[int, float] = {}
+        self._unlinked_since: dict[int, float] = {}
+        self._respawn_not_before: dict[int, float] = {}
+        self._last_respawn = 0.0
+        self._listen_ports: set[int] = set()
         self.swarm_launched = False
         self.target_launched = False
         self._target_mesh_off_at: dict[int, float] = {}
@@ -72,14 +102,20 @@ class FleetOrchestrator:
         self.members: list[FleetMember] = load_members(cfg)
         sync_config_counts(self.cfg, self.members)
         self._sitl_pids: dict[int, int] = {}
-        self._spawn_q: queue.Queue[tuple[FleetMember, str]] = queue.Queue()
+        self._spawn_q: queue.Queue[tuple[FleetMember, str, bool]] = queue.Queue()
         self._spawn_pending: set[int] = set()
         self._reconnect_rr = 0
         self._poll_rr = 0
         self._sitl_up_cache = 0
         self._sitl_up_at = 0.0
         self._sitl_counting = False
+        self.battery = load_battery(cfg)
         self.mesh = mesh_from_cfg(cfg)
+        self._mesh_gw: int | None = None
+        self._wreck: dict[int, tuple[float, float, float, float]] = {}
+        self._sitl_halted: set[int] = set()
+        self.mind = Mind(cfg)
+        self._view: dict[str, float] | None = None
         if not mock and self.mesh.enabled:
             self.mesh.start()
         if not mock:
@@ -98,11 +134,13 @@ class FleetOrchestrator:
         alt_base_p = self.cfg["orbit"]["plane_alt_base_m"]
         alt_step = self.cfg["orbit"]["alt_step_m"]
         copter_i = 0
-        tgt_i = 0
         self.agents.clear()
         self.links.clear()
         self._mock_pos.clear()
+        self._wreck.clear()
+        self._sitl_halted.clear()
         self.targets.clear()
+        self.mind.reset()
 
         for member in members_sorted(self.members):
             sid = member.sysid
@@ -123,15 +161,9 @@ class FleetOrchestrator:
                     loiter_radius_m=loiter_r,
                     pad=pad,
                 )
-                # décaler la patrouille par cible (est) pour ne pas se superposer
-                shift_e = tgt_i * 400.0
-                pts = []
-                for e, n in self.cfg["target_patrol"]["points"]:
-                    pts.append(offset_m(self.home, e + shift_e, n, ctrl.target_alt_m))
-                ctrl.patrol_points = pts
+                arm_wander(ctrl, self.home, self.cfg, view=self._view)
                 self.targets[sid] = ctrl
                 self._mock_pos[sid] = pad
-                tgt_i += 1
             elif member.vehicle == "copter":
                 self.agents[sid] = AgentState(
                     sid,
@@ -152,36 +184,43 @@ class FleetOrchestrator:
                 )
                 self._mock_pos[sid] = pad
 
-    def _enqueue_spawn(self, members: list[FleetMember], vehicle: str = "") -> int:
+    def _enqueue_spawn(self, members: list[FleetMember], vehicle: str = "", restart: bool = False) -> int:
         n = 0
         for member in members:
-            if member.instance in self._spawn_pending:
+            if self._is_crashed(member.sysid) or member.instance in self._spawn_pending:
                 continue
             self._spawn_pending.add(member.instance)
-            self._spawn_q.put((member, vehicle or member.vehicle))
+            self._spawn_q.put((member, vehicle or member.vehicle, restart))
             n += 1
         return n
 
     def _spawn_worker(self) -> None:
-        from sitl.vehicle import spawn_vehicle, port_listening
+        from sitl.vehicle import listen_pid, spawn_vehicle
 
         delay = float(self.cfg["sitl"].get("spawn_delay_s", 0.35))
         while True:
-            member, vehicle = self._spawn_q.get()
+            member, vehicle, restart = self._spawn_q.get()
             try:
+                if self._is_crashed(member.sysid):
+                    continue
                 port = mavlink_tcp_port(member.instance, self.cfg)
-                if not port_listening(port):
-                    pid = spawn_vehicle(
-                        self.cfg, vehicle, member.instance, member.sysid, role=member.role
-                    )
-                    with self._lock:
-                        self._sitl_pids[member.sysid] = pid
-                    for _ in range(40):
-                        if port_listening(port):
-                            break
-                        time.sleep(0.1)
+                pid = spawn_vehicle(
+                    self.cfg,
+                    vehicle,
+                    member.instance,
+                    member.sysid,
+                    role=member.role,
+                    restart=restart,
+                )
+                with self._lock:
+                    self._sitl_pids[member.sysid] = pid
+                for _ in range(40):
+                    if listen_pid(port) is not None:
+                        break
+                    time.sleep(0.1)
                 link = self.links.get(member.sysid)
                 if link:
+                    link.reset_for_sitl_restart()
                     link.ensure_connected(timeout=0)
             except Exception as e:
                 log.error("SITL sysid %s instance %s: %s", member.sysid, member.instance, e)
@@ -190,31 +229,46 @@ class FleetOrchestrator:
                 self._spawn_q.task_done()
                 time.sleep(delay)
 
+    def _kill_listener(self, sid: int, port: int) -> None:
+        from sitl.vehicle import listen_pid
+
+        pid = listen_pid(port)
+        if pid is None:
+            return
+        log.warning("sysid %s TCP :%s muet — kill SITL pid %s", sid, port, pid)
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            return
+        for _ in range(25):
+            if listen_pid(port) is None:
+                return
+            time.sleep(0.1)
+
     def queue_spawn_missing(self) -> dict[str, int]:
         if self.mock:
             return {"queued": 0, "sitl_up": 0, "total": len(self.members)}
-        from sitl.vehicle import listening_tcp_ports
+        from sitl.vehicle import kill_all_sitl
 
-        members = members_sorted(self.members)
-        listen = listening_tcp_ports()
-        sitl_up = 0
-        missing: list[FleetMember] = []
-        for member in members:
-            port = mavlink_tcp_port(member.instance, self.cfg)
-            if port in listen:
-                sitl_up += 1
-            elif member.instance not in self._spawn_pending:
-                missing.append(member)
-        queued = self._enqueue_spawn(missing)
-        if queued:
-            log.info("SITL file: +%s (ports ok %s/%s)", queued, sitl_up, len(members))
-        return {"queued": queued, "sitl_up": sitl_up, "total": len(members)}
+        nkill = kill_all_sitl()
+        for link in self.links.values():
+            link.reset_for_sitl_restart()
+        members = [
+            m
+            for m in members_sorted(self.members)
+            if not self._is_crashed(m.sysid)
+        ]
+        queued = self._enqueue_spawn(members)
+        log.info("SITL launch: wipe %s, file %s/%s", nkill, queued, len(self.members))
+        return {"queued": queued, "sitl_up": 0, "total": len(self.members)}
 
-    def _count_sitl_up(self) -> int:
+    def _count_sitl_up(self) -> tuple[int, set[int]]:
         from sitl.vehicle import listening_tcp_ports
 
         listen = listening_tcp_ports()
-        return sum(1 for m in self.members if mavlink_tcp_port(m.instance, self.cfg) in listen)
+        ours = {mavlink_tcp_port(m.instance, self.cfg) for m in self.members}
+        up = ours & listen
+        return len(up), up
 
     def _refresh_sitl_cache(self) -> None:
         if self._sitl_counting:
@@ -223,45 +277,72 @@ class FleetOrchestrator:
 
         def run() -> None:
             try:
-                n = self._count_sitl_up()
+                n, ports = self._count_sitl_up()
                 with self._lock:
                     self._sitl_up_cache = n
+                    self._listen_ports = ports
                     self._sitl_up_at = time.time()
             finally:
                 self._sitl_counting = False
 
         threading.Thread(target=run, daemon=True, name="sitl-count").start()
 
-    def _mavlink_reconnect_batch(self, now: float, limit: int = 10) -> None:
-        """Rétablit sockets mortes / HB zombie — jamais wait_heartbeat (bloque le tick)."""
+    def _member_for(self, sid: int) -> FleetMember | None:
+        for member in self.members:
+            if member.sysid == sid:
+                return member
+        return None
+
+    def _heal_links(self, now: float) -> None:
+        """Un TCP muet ne bloque pas le tick. Half-open → RST, puis respawn SITL."""
         links = list(self.links.values())
         n = len(links)
         if not n:
             return
-        tried = 0
-        step = 0
-        while tried < limit and step < n:
-            link = links[(self._reconnect_rr + step) % n]
-            step += 1
-            if now < self._reconnect_at.get(link.sysid, 0):
+        acted = 0
+        for i in range(n):
+            link = links[(self._reconnect_rr + i) % n]
+            if self._is_crashed(link.sysid):
                 continue
             if link.linked():
+                self._unlinked_since.pop(link.sysid, None)
                 continue
-            # TCP up, en attente 1er HB : patience 12s puis reopen
-            if link.socket_alive() and not link.last_heartbeat:
-                waited = now - (link._connected_at or now)
-                if waited < 12.0:
-                    continue
-                link.reset_for_sitl_restart()
-            elif link.socket_alive() and link.hb_age_s() >= 30.0:
-                # half-open : reopen
-                link.reset_for_sitl_restart()
-            elif link.socket_alive():
+            since = self._unlinked_since.setdefault(link.sysid, now)
+            action = link_heal_action(now - since, link.socket_alive())
+            if action == "wait":
                 continue
-            self._reconnect_at[link.sysid] = now + 8.0
+            if now < self._reconnect_at.get(link.sysid, 0):
+                continue
+            if action == "respawn":
+                member = self._member_for(link.sysid)
+                port = mavlink_tcp_port(member.instance, self.cfg) if member else 0
+                wedged = port in self._listen_ports
+                # port muet alors que le reste de la flotte écoute : SITL mort
+                missing = bool(self._listen_ports) and not wedged
+                if (
+                    (wedged or missing)
+                    and member is not None
+                    and now >= self._respawn_not_before.get(link.sysid, 0)
+                    and now - self._last_respawn >= 3.0
+                ):
+                    self._last_respawn = now
+                    self._respawn_not_before[link.sysid] = now + 30.0
+                    self._unlinked_since[link.sysid] = now
+                    link.reset_for_sitl_restart()
+                    self._enqueue_spawn([member], restart=wedged)
+                    self._reconnect_rr = (self._reconnect_rr + i + 1) % n
+                    return
+                action = "reset"
+            if link.socket_alive() and (now - link._connected_at) < HB_RESET_S:
+                continue
+            link.reset_for_sitl_restart()
+            self._reconnect_at[link.sysid] = now + 2.0
             link.connect(timeout=0)
-            tried += 1
-        self._reconnect_rr = (self._reconnect_rr + max(step, 1)) % n
+            acted += 1
+            self._reconnect_rr = (self._reconnect_rr + i + 1) % n
+            if acted >= 1:
+                return
+        self._reconnect_rr = (self._reconnect_rr + 1) % n
 
     def _register_swarm_member(self, member: FleetMember) -> None:
         sid = member.sysid
@@ -380,19 +461,25 @@ class FleetOrchestrator:
             a.orbit_radius_m = orbit.geometry.radius_m
             a.orbit_angle = 0.0
 
-        for ctrl in self.targets.values():
-            patrol_pts = [{"lat": p.lat, "lon": p.lon} for p in ctrl.patrol_points]
+        sids = list(self.targets.keys())
+        if sids:
+            view = self._view
             tgt_obj = Objective(
                 new_objective_id(),
-                f"Patrouille cible {ctrl.sysid}",
+                "Patrouille écran",
                 "patrol",
-                Geometry(points=patrol_pts, radius_m=100),
-                assigned_sysids=[ctrl.sysid],
+                Geometry(
+                    points=view_ring(view) if view else [],
+                    radius_m=100,
+                    view=view,
+                ),
+                assigned_sysids=sids,
                 state=ObjectiveState.ASSIGNED,
             )
             self.objectives.append(tgt_obj)
-            ctrl.objective_id = tgt_obj.id
-            ctrl.mission = "patrol"
+            for ctrl in self.targets.values():
+                ctrl.objective_id = tgt_obj.id
+                ctrl.mission = "patrol"
 
     def reconnect_mavlink(self) -> dict[str, int]:
         if self.mock:
@@ -414,16 +501,9 @@ class FleetOrchestrator:
                     pass
                 self._reconnect_at[link.sysid] = now + 30.0
                 continue
-            # mort ou HB périmé : coupe + reconnect non-bloquant
+            # muet : RST. Le tick reconnecte un véhicule à la fois.
             link.reset_for_sitl_restart()
-            self._reconnect_at[link.sysid] = now + 0.05 * i
-        for link in links:
-            if link.linked():
-                continue
-            if time.time() < self._reconnect_at.get(link.sysid, 0):
-                continue
-            link.connect(timeout=0)
-            self._reconnect_at[link.sysid] = time.time() + 1.5
+            self._reconnect_at[link.sysid] = 0.0
 
     def command_swarm(self, action: str, sysids: list[int] | None = None) -> None:
         if action not in ("takeoff", "land"):
@@ -448,10 +528,12 @@ class FleetOrchestrator:
         for agent in self.agents.values():
             if ids is not None and agent.sysid not in ids:
                 continue
-            if not (agent.satcom or agent.mesh_reachable):
+            if agent.batt_rtl:
+                continue
+            if not takeoff and not (agent.satcom or agent.mesh_reachable):
                 continue
             if takeoff:
-                agent._takeoff_sent = False
+                reset_climb(agent)
                 agent._landing_sent = False
                 agent.sim_alt_m = 0.0
             else:
@@ -464,9 +546,8 @@ class FleetOrchestrator:
                 continue
             hit_tgt = True
             if takeoff:
-                ctrl._takeoff_sent = False
+                reset_climb(ctrl)
                 ctrl._landing_sent = False
-                ctrl._airborne_latched = False
                 link = self.links.get(tid)
                 if link and not link.armed:
                     link.clear_arm_desync()
@@ -491,9 +572,13 @@ class FleetOrchestrator:
 
     def _apply_assign_unlocked(self, body: dict) -> Objective:
         v = validate_assign(body)
-        sysids = [s for s in self.resolve_selection(v["selection"]) if self._commandable(s)]
+        sysids = [
+            s
+            for s in self.resolve_selection(v["selection"])
+            if self._commandable(s) and not self.agents[s].batt_rtl
+        ]
         if not sysids:
-            raise ValueError("sélection vide ou hors réseau mesh")
+            raise ValueError("sélection vide, hors réseau mesh ou batterie en RTL")
         mission = v["mission"]
         geom = v["geometry"]
         center = geom.get("center")
@@ -546,7 +631,15 @@ class FleetOrchestrator:
             elif mission == "hold":
                 a.orbit_center = c
             if mission == "converge":
-                if converge_h is not None:
+                gid = str(geom.get("ground_id") or "")
+                site = self.ground.get(gid)
+                a.ground_id = gid if site and not site.destroyed else None
+                # pas de site choisi → mind alloue sol + air
+                a.engage_sysid = None
+                self.mind.mark(a.sysid)
+                if a.ground_id and site:
+                    a.formation_heading = bearing_en(self.home, LatLon(site.lat, site.lon, 0))
+                elif converge_h is not None:
                     a.formation_heading = converge_h
                 # forcer re-push vitesses max au prochain tick
                 self._speed_at[a.sysid] = 0.0
@@ -567,48 +660,75 @@ class FleetOrchestrator:
 
     def _apply_target_unlocked(self, body: dict) -> Objective:
         v = validate_target(body)
-        if not self.target:
+        ctrls = list(self.targets.values())
+        if not ctrls:
             raise ValueError("pas de cible")
         mission = v["mission"]
         geom = v["geometry"]
-        self.target.mission = mission
-        if self.target.phase == FlightPhase.GROUND:
-            self.target._takeoff_sent = False
-        self.target._guided = False
-        # guider = autoriser le vol cible
+        view = parse_view(geom.get("view")) or self._view
+        if view:
+            self._view = view
         self.target_launched = True
 
-        if mission == "patrol":
-            pts = [LatLon(p["lat"], p["lon"], self.target.target_alt_m) for p in geom["points"]]
-            self.target.patrol_points = pts
-            self.target.patrol_index = 0
-        else:
-            center = geom.get("center") or (geom.get("points") or [{}])[0]
-            self.target.loiter_center = LatLon(center["lat"], center["lon"], self.target.target_alt_m)
-            self.target.loiter_radius_m = float(geom.get("radius_m", 100))
+        for ctrl in ctrls:
+            ctrl.mission = mission
+            if ctrl.phase == FlightPhase.GROUND:
+                reset_climb(ctrl)
+            ctrl._guided = False
+            if mission == "patrol":
+                arm_wander(ctrl, self.home, self.cfg, view=view)
+            else:
+                ctrl._wander = False
+                center = geom.get("center") or (geom.get("points") or [{}])[0]
+                ctrl.loiter_center = LatLon(center["lat"], center["lon"], ctrl.target_alt_m)
+                ctrl.loiter_radius_m = float(geom.get("radius_m", 100))
 
+        sids = [c.sysid for c in ctrls]
+        sid_set = set(sids)
         for obj in self.objectives:
-            if self.target.sysid in obj.assigned_sysids and obj.state not in (
+            if sid_set.intersection(obj.assigned_sysids) and obj.state not in (
                 ObjectiveState.INTERRUPTED,
                 ObjectiveState.REACHED,
             ):
                 obj.state = ObjectiveState.INTERRUPTED
 
+        g_pts = view_ring(view) if (mission == "patrol" and view) else geom.get("points", [])
         objective = Objective(
             new_objective_id(),
             v["name"],
             mission,
             Geometry(
                 center=geom.get("center"),
-                points=geom.get("points", []),
+                points=g_pts,
                 radius_m=float(geom.get("radius_m", 100)),
+                view=view if mission == "patrol" else None,
             ),
-            assigned_sysids=[self.target.sysid],
+            assigned_sysids=sids,
             state=ObjectiveState.ASSIGNED,
         )
         self.objectives.append(objective)
-        self.target.objective_id = objective.id
+        for ctrl in ctrls:
+            ctrl.objective_id = objective.id
         return objective
+
+    def set_view(self, body: dict) -> dict[str, float]:
+        view = parse_view(body)
+        if not view:
+            raise ValueError("bornes carte invalides")
+        with self._lock:
+            self._view = view
+            for ctrl in self.targets.values():
+                if ctrl._wander and ctrl.mission == "patrol":
+                    bind_view(ctrl, self.home, view, self.cfg)
+            for obj in reversed(self.objectives):
+                if obj.kind == "patrol" and obj.state not in (
+                    ObjectiveState.INTERRUPTED,
+                    ObjectiveState.REACHED,
+                ):
+                    obj.geometry.view = view
+                    obj.geometry.points = view_ring(view)
+                    break
+        return view
 
     def _mock_motion(self) -> None:
         if not self.swarm_launched:
@@ -618,8 +738,9 @@ class FleetOrchestrator:
             for tid, ctrl in self.targets.items():
                 self._mock_pos[tid] = ctrl.pad or self.home
             return
-        t = time.time() - self._sim_start
         for sid, agent in self.agents.items():
+            if agent.crashed:
+                continue
             pos = self._mock_pos[sid]
             tp = self._mock_pos[self.target.sysid] if self.target else None
             if agent.mission == "orbit" and agent.orbit_center:
@@ -641,11 +762,18 @@ class FleetOrchestrator:
             else:
                 self._mock_pos[sid] = LatLon(pos.lat, pos.lon, agent.target_alt_m)
         for tid, ctrl in self.targets.items():
-            pts = ctrl.patrol_points
-            if pts:
-                idx = int(t / 8) % len(pts)
-                ctrl.patrol_index = idx
-                self._mock_pos[tid] = pts[idx]
+            if ctrl.crashed:
+                continue
+            maybe_roll_wander(ctrl, time.time())
+            goal = current_goal(ctrl)
+            p = self._mock_pos.get(tid)
+            if goal is None or p is None:
+                continue
+            self._mock_pos[tid] = LatLon(
+                p.lat + (goal.lat - p.lat) * 0.06,
+                p.lon + (goal.lon - p.lon) * 0.06,
+                goal.alt_m,
+            )
 
     def _commandable(self, sid: int) -> bool:
         agent = self.agents.get(sid)
@@ -653,13 +781,457 @@ class FleetOrchestrator:
             return False
         return bool(agent.satcom or agent.mesh_reachable)
 
+    def _local_view(self, agent: AgentState) -> LocalView:
+        pos = self._pos_of(agent.sysid)
+        lat, lon = (pos.lat, pos.lon) if pos else (0.0, 0.0)
+        mesh_of = {s: a.mesh_id for s, a in self.agents.items() if not a.crashed}
+        gw = self._mesh_gw
+        rf_map = {s: list(a._rf or []) for s, a in self.agents.items() if not a.crashed}
+        near_sat = [
+            n
+            for n in agent._rf or []
+            if n == gw or (gw is not None and gw in rf_map.get(n, []))
+        ]
+        open_book = agent.mesh_reachable or agent.satcom
+        targets: list[TargetHint] = []
+        for tid, ctrl in self.targets.items():
+            if ctrl.crashed:
+                continue
+            if not open_book and tid != agent.engage_sysid:
+                continue
+            p = self._pos_of(tid)
+            if p is None:
+                continue
+            targets.append(TargetHint(tid, p.lat, p.lon))
+        for site in self._ground_list():
+            if site.destroyed:
+                continue
+            if not open_book and site.id != agent.ground_id:
+                continue
+            targets.append(
+                TargetHint(hint_sysid(site.id), site.lat, site.lon, ground_id=site.id)
+            )
+        engage = (
+            hint_sysid(agent.ground_id)
+            if agent.ground_id
+            else agent.engage_sysid
+        )
+        return LocalView(
+            sysid=agent.sysid,
+            lat=lat,
+            lon=lon,
+            batt=agent.batt_pct,
+            mission=agent.mission,
+            mesh_id=agent.mesh_id,
+            parent_mesh_id=agent.parent_mesh_id,
+            mesh_relay=agent.mesh_relay,
+            satcom=agent.satcom,
+            mesh_reachable=agent.mesh_reachable,
+            rf=list(agent._rf or []),
+            engage=engage,
+            ground_id=agent.ground_id,
+            targets=targets,
+            mesh_of=mesh_of,
+            gateway=gw,
+            near_sat=near_sat,
+            ttl=int((self.cfg.get("mind") or {}).get("ttl", 3)),
+        )
+
+    def _tick_mind(self, now: float) -> None:
+        if not self._mind_on():
+            return
+        views: dict[int, LocalView] = {}
+        for sid, agent in self.agents.items():
+            if agent.crashed:
+                self.mind.drop(sid)
+                continue
+            views[sid] = self._local_view(agent)
+        decisions = self.mind.tick(views, now)
+        for sid, dec in decisions.items():
+            agent = self.agents.get(sid)
+            if agent is None or agent.crashed:
+                continue
+            if agent.mission == "converge":
+                gid = self._ground_id_for_hint(dec.engage_sysid)
+                if gid:
+                    agent.ground_id = gid
+                    agent.engage_sysid = None
+                else:
+                    agent.ground_id = None
+                    agent.engage_sysid = dec.engage_sysid
+            agent.mesh_id = dec.mesh_id
+            agent.parent_mesh_id = dec.parent_mesh_id
+            agent.mesh_relay = dec.mesh_relay
+            agent.mind_rule = dec.label
+        rf = {sid: list(a._rf or []) for sid, a in self.agents.items() if not a.crashed}
+        mesh_of = {sid: a.mesh_id for sid, a in self.agents.items() if not a.crashed}
+        parts = [
+            route_mail(sid, msg, rf, mesh_of)
+            for sid, dec in decisions.items()
+            for msg in dec.outbound
+        ]
+        if parts:
+            self.mind.deliver(merge_routes(parts))
+
+    def _ground_id_for_hint(self, hid: int | None) -> str | None:
+        if hid is None or hid >= 0:
+            return None
+        for site in self._ground_list():
+            if not site.destroyed and hint_sysid(site.id) == hid:
+                return site.id
+        return None
+
+    def _fill_unassigned_converge(self) -> None:
+        """Si mind n'a pas choisi : sol le plus proche (cap), sinon ★ air."""
+        hunters = [
+            a for a in self.agents.values() if a.mission == "converge" and not a.crashed
+        ]
+        if not hunters:
+            return
+        sites = [s for s in self._ground_list() if not s.destroyed]
+        cap = int(DEFAULT_RULES["max_per_target"])
+        counts: dict[str, int] = {}
+        for a in hunters:
+            if a.ground_id:
+                counts[a.ground_id] = counts.get(a.ground_id, 0) + 1
+        air = self.target.sysid if self.target and not self.target.crashed else None
+        for a in hunters:
+            if a.ground_id or a.engage_sysid:
+                continue
+            pos = self._pos_of(a.sysid)
+            if pos is not None and sites:
+                pick = min(
+                    sites,
+                    key=lambda s: (
+                        counts.get(s.id, 0) >= cap,
+                        distance_m(pos, LatLon(s.lat, s.lon, 0.0)),
+                    ),
+                )
+                if counts.get(pick.id, 0) < cap or air is None:
+                    a.ground_id = pick.id
+                    counts[pick.id] = counts.get(pick.id, 0) + 1
+                    continue
+            if air is not None:
+                a.engage_sysid = air
+
+    def _converge_anchor(self, agent: AgentState, aircraft: LatLon | None) -> LatLon | None:
+        pos = self._engagement_pos(agent)
+        return pos if pos is not None else aircraft
+
+    def _engagement_pos(self, agent: AgentState) -> LatLon | None:
+        if agent.ground_id:
+            site = self.ground.get(agent.ground_id)
+            if site and not site.destroyed:
+                return LatLon(site.lat, site.lon, 0.0)
+            return None
+        sid = agent.engage_sysid
+        if sid is None and self.target and not self.target.crashed:
+            sid = self.target.sysid
+        if sid is None:
+            return None
+        ctrl = self.targets.get(sid)
+        if ctrl is None or ctrl.crashed:
+            return None
+        return self._pos_of(sid)
+
+    def _aircraft_fix(self, sysid: int) -> TargetFix | None:
+        ctrl = self.targets.get(sysid)
+        if ctrl is None or ctrl.crashed:
+            return None
+        if self.mock:
+            p = self._mock_pos.get(sysid)
+            if p is None:
+                return None
+            return TargetFix(sysid, p.lat, p.lon, self.home.alt_m + p.alt_m, p.alt_m)
+        link = self.links.get(sysid)
+        if link is None or abs(link.lat) < 1e-4:
+            return None
+        return TargetFix(
+            sysid,
+            link.lat,
+            link.lon,
+            link.alt_m,
+            link.relative_alt_m,
+            link.vn_m_s,
+            link.ve_m_s,
+            link.vd_m_s,
+            link.hdg,
+        )
+
+    def _target_fix(self, agent: AgentState) -> TargetFix | None:
+        """Position réelle de la cible engagée. ArduPilot fait l'asservissement."""
+        if agent.mission != "converge" or agent.vehicle != "copter":
+            return None
+        if agent.ground_id:
+            site = self.ground.get(agent.ground_id)
+            if site is None or site.destroyed:
+                return None
+            return TargetFix(GROUND_SYSID, site.lat, site.lon, self.home.alt_m, 0.0)
+        sid = agent.engage_sysid
+        if sid is None and self.target and not self.target.crashed:
+            sid = self.target.sysid
+        if sid is None:
+            return None
+        return self._aircraft_fix(sid)
+
+    def _assigned_ground(self) -> GroundSite | None:
+        sites: list[GroundSite] = []
+        pts: list[LatLon] = []
+        seen: set[str] = set()
+        for agent in self.agents.values():
+            if agent.crashed or agent.mission != "converge" or not agent.ground_id:
+                continue
+            site = self.ground.get(agent.ground_id)
+            if site is None or site.destroyed:
+                continue
+            pos = self._pos_of(agent.sysid)
+            if pos is not None:
+                pts.append(pos)
+            if site.id not in seen:
+                seen.add(site.id)
+                sites.append(site)
+        if not sites:
+            return None
+        if len(sites) == 1 or not pts:
+            return sites[0]
+        origin = LatLon(
+            sum(p.lat for p in pts) / len(pts),
+            sum(p.lon for p in pts) / len(pts),
+            0.0,
+        )
+        return min(sites, key=lambda s: distance_m(origin, LatLon(s.lat, s.lon, 0.0)))
+
+    def _mind_on(self) -> bool:
+        return bool((self.cfg.get("mind") or {}).get("enabled", True))
+
+    def _feed_designations(self) -> None:
+        """Cible choisie vers chaque drone (mind) ou panier passerelle."""
+        if self.mock:
+            return
+        if self._mind_on():
+            self._feed_per_drone()
+            return
+        if not any(
+            a.mission == "converge" and not a.crashed and a.vehicle == "copter"
+            for a in self.agents.values()
+        ):
+            return
+        gw = self._mesh_gw
+        link = self.links.get(gw) if gw is not None else None
+        if link is None or not link.linked():
+            return
+        air = [
+            fix
+            for tid, ctrl in self.targets.items()
+            if not ctrl.crashed and (fix := self._aircraft_fix(tid)) is not None
+        ]
+        site = self._assigned_ground()
+        feed_gateway(link, air, (site.lat, site.lon) if site is not None else None)
+
+    def _feed_per_drone(self) -> None:
+        for sid, agent in self.agents.items():
+            if agent.crashed or agent.mission != "converge" or agent.vehicle != "copter":
+                continue
+            link = self.links.get(sid)
+            if link is None or not link.linked():
+                continue
+            if agent.ground_id:
+                site = self.ground.get(agent.ground_id)
+                if site is None or site.destroyed:
+                    continue
+                feed_target(
+                    link, TargetFix(GROUND_SYSID, site.lat, site.lon, self.home.alt_m, 0.0)
+                )
+                send_ground_designation(link, site.lat, site.lon)
+                continue
+            fix = self._target_fix(agent)
+            if fix is not None:
+                feed_target(link, fix)
+
+    def _pos_of(self, sid: int) -> LatLon | None:
+        if self.mock:
+            p = self._mock_pos.get(sid)
+            return p
+        link = self.links.get(sid)
+        if not link or abs(link.lat) < 1e-4:
+            return None
+        return LatLon(link.lat, link.lon, link.relative_alt_m)
+
+    def _capture_pose(self, sid: int) -> tuple[float, float, float, float]:
+        """lat, lon, alt relative, cap — figés au crash."""
+        if self.mock:
+            p = self._mock_pos.get(sid)
+            if p is not None:
+                return (p.lat, p.lon, p.alt_m, 0.0)
+        else:
+            link = self.links.get(sid)
+            if link is not None and abs(link.lat) > 1e-4:
+                return (link.lat, link.lon, link.relative_alt_m, link.hdg)
+        owner = self.agents.get(sid) or self.targets.get(sid)
+        pad = (owner.pad if owner is not None else None) or self.home
+        return (pad.lat, pad.lon, 0.0, 0.0)
+
+    def _pin_wreck(
+        self, sid: int, lat: float, lon: float, alt: float, hdg: float, gs: float
+    ) -> tuple[float, float, float, float, float]:
+        wreck = self._wreck.get(sid)
+        if wreck is None:
+            return lat, lon, alt, hdg, gs
+        return wreck[0], wreck[1], wreck[2], wreck[3], 0.0
+
+    def _is_crashed(self, sid: int) -> bool:
+        agent = self.agents.get(sid)
+        if agent is not None and agent.crashed:
+            return True
+        ctrl = self.targets.get(sid)
+        return ctrl is not None and ctrl.crashed
+
+    def _stop_sitl(self, sid: int) -> None:
+        """Tue le process SITL. Pas de respawn : le heal ignore les crashés."""
+        if self.mock or sid in self._sitl_halted:
+            return
+        self._sitl_halted.add(sid)
+        link = self.links.get(sid)
+        if link is not None:
+            link.reset_for_sitl_restart()
+        member = self._member_for(sid)
+        if member is None:
+            return
+        inst = member.instance
+
+        def run() -> None:
+            from sitl.vehicle import kill_instance
+
+            kill_instance(inst)
+            log.info("SITL sysid %s instance %s arrêté", sid, inst)
+
+        threading.Thread(target=run, daemon=True, name=f"sitl-halt-{sid}").start()
+
+    def _mark_crashed(self, owner, sid: int) -> None:
+        self._wreck.setdefault(sid, self._capture_pose(sid))
+        owner.crashed = True
+        owner._crash_cmd = time.time()
+        self.mind.drop(sid)
+        self._stop_sitl(sid)
+
+    def _closest_striker(self, tpos: LatLon, hit_m: float) -> tuple[int, float] | None:
+        best_sid: int | None = None
+        best_d = hit_m
+        for sid, agent in self.agents.items():
+            if agent.crashed or agent.mission != "converge":
+                continue
+            pos = self._pos_of(sid)
+            # pas au sol : les pads sont à 1 m, ça percuterait au spawn
+            if pos is None or pos.alt_m < 5.0:
+                continue
+            dist = distance_m(pos, tpos)
+            if dist <= best_d:
+                best_sid, best_d = sid, dist
+        if best_sid is None:
+            return None
+        return best_sid, best_d
+
+    def _pursuit_alive(self) -> bool:
+        for ctrl in self.targets.values():
+            if not ctrl.crashed:
+                return True
+        for agent in self.agents.values():
+            if agent.crashed or agent.mission != "converge" or not agent.ground_id:
+                continue
+            site = self.ground.get(agent.ground_id)
+            if site is not None and not site.destroyed:
+                return True
+        return False
+
+    def _finish_strike(self, striker: AgentState, label: str) -> None:
+        if not self._pursuit_alive():
+            for other in self.agents.values():
+                if other.mission == "converge" and not other.crashed:
+                    other.mission = None
+                    other.ground_id = None
+                    other.engage_sysid = None
+            for obj in self.objectives:
+                if obj.id == striker.objective_id and obj.state not in (
+                    ObjectiveState.INTERRUPTED,
+                    ObjectiveState.REACHED,
+                ):
+                    obj.state = ObjectiveState.REACHED
+        for other in self.agents.values():
+            if other.mission == "converge" and not other.crashed:
+                self.mind.mark(other.sysid)
+        log.info("percussion %s", label)
+
+    def _strike_targets(self) -> None:
+        """Percussion : un drone en traitement à ≤ hit_m crash avec la cible (vol ou sol)."""
+        hit_m = float((self.cfg.get("converge") or {}).get("hit_m", 15.0))
+        for tid, ctrl in self.targets.items():
+            if ctrl.crashed:
+                continue
+            tpos = self._pos_of(tid)
+            if tpos is None:
+                continue
+            hit = self._closest_striker(tpos, hit_m)
+            if hit is None:
+                continue
+            sid, dist = hit
+            striker = self.agents[sid]
+            self._mark_crashed(striker, sid)
+            self._mark_crashed(ctrl, tid)
+            self._finish_strike(striker, f"sysid {sid} → cible {tid} ({dist:.1f} m)")
+            return
+        for site in self._ground_list():
+            if site.destroyed:
+                continue
+            hit = self._closest_striker(LatLon(site.lat, site.lon, 0.0), hit_m)
+            if hit is None:
+                continue
+            sid, dist = hit
+            striker = self.agents[sid]
+            site.destroyed = True
+            self._mark_crashed(striker, sid)
+            self._finish_strike(striker, f"sysid {sid} → {site.name} ({dist:.1f} m)")
+            return
+
+    def _ground_list(self) -> list[GroundSite]:
+        with self._ground_lock:
+            return list(self.ground.values())
+
+    def add_ground(self, kind: str, lat: float, lon: float) -> GroundSite:
+        with self._ground_lock:
+            n = 1 + sum(1 for s in self.ground.values() if s.kind == kind)
+            site = make_site(kind, lat, lon, n)
+            self.ground[site.id] = site
+        for a in self.agents.values():
+            if a.mission == "converge" and not a.crashed:
+                self.mind.mark(a.sysid)
+        log.info("sol %s %s %.5f %.5f", site.kind, site.id, site.lat, site.lon)
+        return site
+
+    def remove_ground(self, site_id: str) -> None:
+        with self._ground_lock:
+            if site_id not in self.ground:
+                raise ValueError("cible au sol inconnue")
+            del self.ground[site_id]
+        for a in self.agents.values():
+            if a.ground_id == site_id:
+                a.ground_id = None
+                self.mind.mark(a.sysid)
+
+    def _living_gateway(self) -> int | None:
+        pref = int((self.cfg.get("mesh") or {}).get("gateway_sysid", 1))
+        alive = [sid for sid, agent in self.agents.items() if not agent.crashed]
+        return living_gateway(pref, alive)
+
     def _apply_mesh_radio(self) -> None:
-        """Portée RF, chemin jusqu'à la passerelle SAT, voisins pour la séparation."""
+        """Portée RF entre vivants. Un crash n'est ni relais, ni voisin, ni racine."""
         mesh_cfg = self.cfg.get("mesh") or {}
         range_m = float(mesh_cfg.get("range_m", 200.0))
-        gw = int(mesh_cfg.get("gateway_sysid", 1))
+        gw = self._living_gateway()
+        self._mesh_gw = gw
         pos: dict[int, tuple[float, float]] = {}
-        for sid in self.agents:
+        for sid, agent in self.agents.items():
+            if agent.crashed:
+                continue
             if self.mock:
                 p = self._mock_pos.get(sid)
                 if p is None:
@@ -672,13 +1244,20 @@ class FleetOrchestrator:
                 lat, lon = link.lat, link.lon
             pos[sid] = (lat, lon)
         nbrs = rf_neighbors(pos, range_m) if pos else {}
-        reach = reachable(gw, nbrs) if gw in pos else set(self.agents)
+        mesh_id = {sid: a.mesh_id for sid, a in self.agents.items() if not a.crashed}
+        parent = {sid: a.parent_mesh_id for sid, a in self.agents.items() if not a.crashed}
+        relay = {sid: a.mesh_relay for sid, a in self.agents.items() if not a.crashed}
+        logical = mesh_neighbors(nbrs, mesh_id, parent, relay)
+        if gw is not None and gw in pos:
+            reach = command_reach(gw, logical, mesh_id)
+        else:
+            reach = set(pos)
         edges: list[dict] = []
         seen: set[tuple[int, int]] = set()
-        for a, nlist in nbrs.items():
+        for a, nlist in logical.items():
             for b in nlist:
                 key = (a, b) if a < b else (b, a)
-                if key in seen or key[0] == key[1]:
+                if key in seen or key[0] == key[1] or key[0] not in pos or key[1] not in pos:
                     continue
                 seen.add(key)
                 edges.append(
@@ -687,7 +1266,7 @@ class FleetOrchestrator:
                         "b": key[1],
                         "pkts": 1,
                         "bytes": 0,
-                        "kind": "mesh",
+                        "kind": edge_kind(key[0], key[1], mesh_id, relay),
                         "age_ms": 0,
                         "dist_m": round(horiz_m(pos[key[0]], pos[key[1]]), 1),
                     }
@@ -695,26 +1274,39 @@ class FleetOrchestrator:
         self._rf_links = edges
         gw_ll = pos.get(gw)
         for sid, agent in self.agents.items():
-            agent.satcom = sid == gw
+            if agent.crashed:
+                agent.satcom = False
+                agent.mesh_reachable = False
+                agent.mesh_peers = 0
+                agent._sep = []
+                agent._rf = []
+                continue
+            agent.satcom = sid == gw and agent.mesh_id == SAT_MESH
             if sid not in pos:
                 agent.mesh_reachable = True
                 agent.mesh_peers = 0
                 agent._sep = []
+                agent._rf = []
                 continue
-            agent.mesh_peers = len(nbrs.get(sid, []))
+            agent._rf = list(nbrs.get(sid, []))
+            agent.mesh_peers = len(logical.get(sid, []))
             agent.mesh_reachable = sid in reach or agent.satcom
             agent._sep = [LatLon(pos[n][0], pos[n][1], 0) for n in nbrs.get(sid, [])]
             if agent.mesh_reachable and gw_ll is not None:
                 agent._gw_lat, agent._gw_lon = gw_ll
 
-    def _sync_converge_headings(self, target_pos: LatLon) -> None:
-        """Un cap partagé centroid→cible pour toute la formation converge."""
-        by_obj: dict[str, list[AgentState]] = {}
+    def _sync_converge_headings(self) -> None:
+        """Cap partagé centroid→cible, par cible engagée."""
+        groups: dict[tuple[str, int | str | None], list[AgentState]] = {}
         for agent in self.agents.values():
-            if agent.mission != "converge" or not agent.objective_id:
+            if agent.crashed or agent.mission != "converge" or not agent.objective_id:
                 continue
-            by_obj.setdefault(agent.objective_id, []).append(agent)
-        for agents in by_obj.values():
+            key = ("ground", agent.ground_id) if agent.ground_id else ("air", agent.engage_sysid)
+            groups.setdefault(key, []).append(agent)
+        for agents in groups.values():
+            target_pos = self._engagement_pos(agents[0])
+            if target_pos is None:
+                continue
             lats: list[float] = []
             lons: list[float] = []
             for a in agents:
@@ -744,7 +1336,6 @@ class FleetOrchestrator:
         if link := self.links.get(sid):
             if link.relative_alt_m >= 2.0:
                 agent.sim_alt_m = link.relative_alt_m
-                agent._airborne_latched = True
                 return
             if agent._airborne_latched:
                 # GPI flash : ne pas écraser avec une fausse montée depuis 0
@@ -766,20 +1357,55 @@ class FleetOrchestrator:
         if agent.sim_alt_m >= agent.target_alt_m * 0.85:
             agent.phase = __import__("fleet.mission", fromlist=["FlightPhase"]).FlightPhase.AIRBORNE
 
+    def _tick_battery(self, dt: float) -> None:
+        step = min(max(dt, 0.0), 1.0)
+        batt = self.battery
+
+        def one(obj, link, launched: bool) -> None:
+            airborne = False
+            if not obj.crashed:
+                if self.mock:
+                    airborne = launched and obj.phase.value != "ground"
+                elif link is not None and (obj._airborne_latched or link.relative_alt_m >= 2.5):
+                    airborne = True
+            if airborne:
+                obj.batt_pct = drain(obj.batt_pct, step, obj.vehicle, batt)
+            if airborne and not obj.batt_rtl and needs_rtl(obj.batt_pct, batt):
+                obj.batt_rtl = True
+                obj.mission = None
+                if link is not None and link.linked():
+                    link.set_mode("RTL", min_period_s=1.0)
+
+        for agent in self.agents.values():
+            one(agent, None if self.mock else self.links.get(agent.sysid), self.swarm_launched)
+        for ctrl in self.targets.values():
+            one(ctrl, None if self.mock else self.links.get(ctrl.sysid), self.target_launched)
+
+    def update_battery(self, body: dict) -> dict:
+        self.battery = save_battery({**self.battery, **(body or {})})
+        self.cfg["battery"] = dict(self.battery)
+        return self.battery
+
+    def recharge_batteries(self) -> None:
+        for obj in (*self.agents.values(), *self.targets.values()):
+            obj.batt_pct = 100.0
+            obj.batt_rtl = False
+
     def tick(self) -> None:
         now = time.time()
         dt = now - self._last_tick
         if dt > 0:
             self.realtime_ratio = min(10.0, 0.05 / dt) if dt > 0.2 else 1.0
         self._last_tick = now
+        self._tick_battery(dt)
 
         if self.mock:
             self._mock_motion()
         else:
             if now - self._sitl_up_at >= 8.0:
                 self._refresh_sitl_cache()
-            # sockets mortes seulement (pas de close prophylactique)
-            self._mavlink_reconnect_batch(now, limit=6)
+            # un connect max / tick — un half-open ne fige pas l'UI
+            self._heal_links(now)
             links = list(self.links.values())
             n = len(links)
             if n:
@@ -799,10 +1425,12 @@ class FleetOrchestrator:
             )
             target_pos = tp
 
-        if target_pos is not None:
-            self._sync_converge_headings(target_pos)
-
         self._apply_mesh_radio()
+        self._tick_mind(now)
+        self._fill_unassigned_converge()
+        self._feed_designations()
+        self._strike_targets()
+        self._sync_converge_headings()
 
         for sid, agent in self.agents.items():
             if self.mock:
@@ -813,7 +1441,8 @@ class FleetOrchestrator:
                 # vitesses après décollage ; converge → refresh plus souvent
                 speed_period = 2.0 if agent.mission == "converge" else 10.0
                 if (
-                    link.linked()
+                    not agent.crashed
+                    and link.linked()
                     and (agent._airborne_latched or link.relative_alt_m >= 5.0)
                     and now - self._speed_at.get(sid, 0) > speed_period
                 ):
@@ -824,15 +1453,26 @@ class FleetOrchestrator:
                     self._speed_at[sid] = now
                 pos = LatLon(link.lat, link.lon, link.relative_alt_m)
                 rel = link.relative_alt_m
+                anchor = self._converge_anchor(agent, target_pos)
                 try:
                     tick_agent(
-                        agent, pos, rel, link, self.home, self.cfg, target_pos, now, self.swarm_launched
+                        agent,
+                        pos,
+                        rel,
+                        link,
+                        self.home,
+                        self.cfg,
+                        anchor,
+                        now,
+                        self.swarm_launched,
+                        self._target_fix(agent),
                     )
                 except Exception:
                     log.debug("agent %s tick", sid, exc_info=True)
                 # fallback cinématique seulement si pas de fix EKF après longtemps
                 if (
                     self.swarm_launched
+                    and not agent.crashed
                     and link.relative_alt_m < 2.0
                     and not agent._airborne_latched
                     and not link.position_ok()
@@ -846,7 +1486,8 @@ class FleetOrchestrator:
                 if not link:
                     continue
                 if (
-                    link.linked()
+                    not ctrl.crashed
+                    and link.linked()
                     and (ctrl._airborne_latched or link.relative_alt_m >= 5.0)
                     and now - self._speed_at.get(tid, 0) > 10.0
                 ):
@@ -872,7 +1513,7 @@ class FleetOrchestrator:
                 )
 
         for obj in self.objectives:
-            if obj.state in (ObjectiveState.DRAFT, ObjectiveState.INTERRUPTED):
+            if obj.state in (ObjectiveState.DRAFT, ObjectiveState.INTERRUPTED, ObjectiveState.REACHED):
                 continue
             arrived = 0
             for sid in obj.assigned_sysids:
@@ -906,6 +1547,7 @@ class FleetOrchestrator:
                 gs = 8.0 if agent.mission == "converge" else 3.0
             elif link:
                 hdg, gs = link.hdg, link.groundspeed_m_s
+            lat, lon, alt, hdg, gs = self._pin_wreck(sid, lat, lon, alt, hdg, gs)
             meta = mavlink_ui(link, self.mock, agent.sim_alt_m)
             drones.append(
                 {
@@ -931,6 +1573,7 @@ class FleetOrchestrator:
             hdg, gs = 0.0, 0.0
             if not self.mock and link:
                 hdg, gs = link.hdg, link.groundspeed_m_s
+            lat, lon, alt_t, hdg, gs = self._pin_wreck(tid, lat, lon, alt_t, hdg, gs)
             meta = mavlink_ui(link, self.mock, alt_t if alt_t > 1 else 0)
             drones.append(
                 {
@@ -964,6 +1607,12 @@ class FleetOrchestrator:
                 d["mesh_isolated"] = True
                 d["mesh_reachable"] = False
                 d["satcom"] = False
+            elif agent is not None and agent.crashed:
+                d["satcom"] = False
+                d["mesh_reachable"] = False
+                d["mesh_peers"] = 0
+                d["mesh_tx"] = False
+                d["mesh_isolated"] = False
             elif agent is not None:
                 d["satcom"] = agent.satcom
                 d["mesh_reachable"] = agent.mesh_reachable
@@ -996,12 +1645,15 @@ class FleetOrchestrator:
             "target_sysids": tids,
             "swarm_launched": self.swarm_launched,
             "target_launched": self.target_launched,
+            "ground": [s.to_dict() for s in self._ground_list()],
             "fleet": {
                 "copters": int(self.cfg["copters"]),
                 "planes": int(self.cfg["planes"]),
                 "targets": len(self.targets),
                 "swarm": len(self.agents),
             },
+            "battery": self.battery,
+            "mind": self.mind.snapshot(),
         }
 
 
@@ -1060,13 +1712,20 @@ def make_handler(orch: FleetOrchestrator, dev: bool = False):
                 self.send_header("Cache-Control", "no-cache")
                 self.send_header("Access-Control-Allow-Origin", "*")
                 self.end_headers()
+                # Un onglet qui ne lit plus ne doit pas remplir les buffers noyau
+                # (ENOBUFS) : ça fige le SITL derrière.
+                try:
+                    self.connection.settimeout(1.0)
+                    self.connection.setsockopt(socket.SOL_SOCKET, socket.SO_SNDBUF, 65536)
+                except OSError:
+                    pass
                 try:
                     while True:
                         data = json.dumps(orch.snapshot())
                         self.wfile.write(f"data: {data}\n\n".encode())
                         self.wfile.flush()
                         time.sleep(0.25)
-                except (BrokenPipeError, ConnectionResetError, OSError):
+                except (BrokenPipeError, ConnectionResetError, TimeoutError, OSError):
                     return
             if self.path.startswith("/viewer/") or self.path in ("/", "/index.html"):
                 rel = self.path.lstrip("/")
@@ -1109,6 +1768,17 @@ def make_handler(orch: FleetOrchestrator, dev: bool = False):
             except json.JSONDecodeError:
                 self._json(400, {"error": "JSON invalide"})
                 return
+            if self.path == "/api/battery":
+                try:
+                    orch.update_battery(body)
+                    self._json(200, {"ok": True, "battery": orch.battery})
+                except (TypeError, ValueError) as e:
+                    self._json(400, {"error": str(e) or "batterie invalide"})
+                return
+            if self.path == "/api/battery/recharge":
+                orch.recharge_batteries()
+                self._json(200, {"ok": True})
+                return
             if self.path == "/api/mavlink/reconnect":
                 sitl = orch.reconnect_mavlink()
                 self._json(200, {"ok": True, **sitl})
@@ -1142,6 +1812,31 @@ def make_handler(orch: FleetOrchestrator, dev: bool = False):
                     count = body.get("count", 1)
                     out = orch.add_drones(vehicle, count)
                     self._json(200, {"ok": True, **out})
+                except ValueError as e:
+                    self._json(400, {"error": str(e)})
+                return
+            if self.path == "/api/ground":
+                try:
+                    site = orch.add_ground(
+                        str(body.get("kind") or ""),
+                        float(body["lat"]),
+                        float(body["lon"]),
+                    )
+                    self._json(200, {"ok": True, "site": site.to_dict()})
+                except (KeyError, TypeError, ValueError) as e:
+                    self._json(400, {"error": str(e) or "cible au sol invalide"})
+                return
+            if self.path == "/api/ground/remove":
+                try:
+                    orch.remove_ground(str(body.get("id") or ""))
+                    self._json(200, {"ok": True})
+                except ValueError as e:
+                    self._json(400, {"error": str(e)})
+                return
+            if self.path == "/api/view":
+                try:
+                    orch.set_view(body)
+                    self._json(200, {"ok": True})
                 except ValueError as e:
                     self._json(400, {"error": str(e)})
                 return
@@ -1190,16 +1885,6 @@ def run_server(cfg: dict, mock: bool = False, dev: bool = False) -> None:
     if not mock:
         orch.connect_all()
 
-    def loop():
-        while True:
-            try:
-                with orch._lock:
-                    orch.tick()
-            except Exception:
-                log.exception("tick")
-            time.sleep(0.05)
-
-    threading.Thread(target=loop, daemon=True).start()
     host = cfg["server"]["host"]
     port = int(cfg["server"]["port"])
     pid_path = ROOT / ".orch.pid"
@@ -1220,14 +1905,45 @@ def run_server(cfg: dict, mock: bool = False, dev: bool = False) -> None:
             time.sleep(0.25)
     if httpd is None:
         raise OSError(f"impossible d'écouter {host}:{port}")
+
+    def loop():
+        while True:
+            try:
+                # Pas de _lock ici : un send TCP ne doit pas bloquer /api/mission.
+                orch.tick()
+            except Exception:
+                log.exception("tick")
+            time.sleep(0.05)
+
+    # tick seulement après bind : un échec de port ne laisse pas de TCP SITL orphelins
+    threading.Thread(target=loop, daemon=True, name="tick").start()
     log.info("http://%s:%s/viewer/index.html (mock=%s dev=%s)", host, port, mock, dev)
     try:
         httpd.serve_forever()
     finally:
         httpd.server_close()
+        for link in list(orch.links.values()):
+            link.reset_for_sitl_restart()
+
+
+def load_dotenv() -> None:
+    """Charge .env local sans écraser l'environnement déjà défini."""
+    path = ROOT / ".env"
+    if not path.is_file():
+        return
+    for raw in path.read_text().splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip().strip("'").strip('"')
+        if key and key not in os.environ:
+            os.environ[key] = val
 
 
 def load_config() -> dict:
+    load_dotenv()
     with open(ROOT / "config.yaml") as f:
         cfg = yaml.safe_load(f)
     cfg["sitl"]["ardupilot_dir"] = os.path.expanduser(cfg["sitl"]["ardupilot_dir"])

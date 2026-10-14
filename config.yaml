@@ -1,7 +1,7 @@
-# Effectifs. 10 quads essaim + 2 cibles avion (hors mesh).
+# Effectifs. 10 quads essaim + 4 cibles avion (hors mesh).
 copters: 10
 planes: 0
-targets: 2
+targets: 4
 target_sysid: 100
 # Cibles ★ : copter | plane
 target_vehicle: plane
@@ -43,10 +43,17 @@ mesh:
   gateway_sysid: 1
   # P2P_TYPE=10 (SITL) injecté via sitl/copter.parm
 
-# Vitesses : quads = ratio × croisière avion (cible)
+# Vitesses : quads = ratio × croisière avion. Le traitement autonome repousse ce dash.
 speeds:
   plane_m_s: 20.0
   copter_plane_ratio: 3.0
+
+# SOC simulé (Wh). Décharge seulement en l'air. battery.json écrase ces défauts.
+battery:
+  capacity_wh: 400
+  copter_w: 900
+  plane_w: 250
+  rtl_pct: 20
 
 orbit:
   default_radius_m: 200.0
@@ -62,14 +69,21 @@ converge:
   copter_ring_m: 15.0
   plane_loiter_m: 150.0
   arrive_m: 25.0
+  # percussion 3D : le drone et la cible passent en crash SITL
+  hit_m: 15.0
 
 target_patrol:
-  # offsets en m (est, nord) depuis la mairie
+  # fallback EN (m) si pas encore de viewport GCS
   points:
     - [250, 0]
     - [250, 200]
     - [80, 200]
     - [80, 0]
+  margin_m: 140
+  alt_min_m: 70
+  alt_max_m: 180
+  dwell_s: [5, 22]
+  loiter_m: [40, 240]
 
 server:
   host: 127.0.0.1
@@ -77,3 +91,10 @@ server:
 
 openrouter:
   model: meta-llama/llama-3.2-3b-instruct
+
+# Une session par SITL. OpenRouter n'écrit que les règles ; le tick les exécute.
+mind:
+  enabled: true
+  interval_s: 20
+  timeout_s: 20
+  ttl: 3
